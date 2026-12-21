@@ -1912,6 +1912,24 @@ def process_data_wrapper(buoy_designation, startDate=None, endDate=None, log=Non
         latest_met = met_latest.loc[:, merged_met.columns].copy()
         latest_qc = met_latest.loc[:, merged_qc.columns].copy()
 
+        # Drop the existing rows that the newly processed data replaces.
+        # A reprocessed record can land a second or so away from the old
+        # record of the same sample, so match within a tolerance instead
+        # of on exact timestamps. Existing rows in gaps that the new
+        # processing did not cover are kept.
+        replace_tol = np.timedelta64(2, 'm')
+        new_times = np.sort(pd.to_datetime(merged_met['time']).to_numpy())
+        old_times = pd.to_datetime(latest_met['time']).to_numpy()
+        if (len(new_times) > 0) and (len(old_times) > 0):
+            after = np.searchsorted(new_times, old_times)
+            before = np.clip(after - 1, 0, len(new_times) - 1)
+            after = np.clip(after, 0, len(new_times) - 1)
+            nearest_gap = np.minimum(np.abs(old_times - new_times[before]),
+                                     np.abs(new_times[after] - old_times))
+            superseded = nearest_gap <= replace_tol
+            latest_met = latest_met.loc[~superseded]
+            latest_qc = latest_qc.loc[~superseded]
+
         finalmet_df = pd.concat([latest_met, merged_met]).reset_index(drop=True)
         finalmet_qcdf = pd.concat([latest_qc, merged_qc]).reset_index(drop=True)
     else:
