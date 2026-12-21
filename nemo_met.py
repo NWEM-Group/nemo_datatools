@@ -104,10 +104,12 @@ def average_datadf(data_df, varnames, average_window):
                 meanchunk = np.nanmean(varchunk)
             return np.round(meanchunk, 4)
         
-        meanvar.append(average_chunk(var[:jumps[0]+1], varname))
-        for ii in range(1, len(jumps)-1):            
-            meanvar.append(average_chunk(var[jumps[ii]+1:jumps[ii+1]], varname))
-        meanvar.append(average_chunk(var[jumps[-1]+1:], varname))
+        # Each jump index marks the last sample of a burst, so burst k
+        # spans var[starts[k]:ends[k]] (a single burst if there are no jumps)
+        starts = [0] + [jump+1 for jump in jumps]
+        ends = [jump+1 for jump in jumps] + [len(var)]
+        for start, end in zip(starts, ends):
+            meanvar.append(average_chunk(var[start:end], varname))
         return meanvar
         
     # Average the timestamp variable for each data jump
@@ -525,10 +527,15 @@ def rotate_vaisala_winds(buoy_designation, wind_filename, ica_filename):
     ica_dates = [nemo.round_seconds(ii) for ii in ica_df['time']]
     
     # Null out bad compass data
-    ica_df.loc[np.logical_and(np.logical_and(ica_df['psi']==0, ica_df['phi']==0),
-                              np.logical_and(ica_df['tilt']==0, ica_df['mag']==0),
-                              ica_df['inc']==90),
-               ica_df.columns.drop('timestamp')] = np.nan
+    bad_compass = (
+        ica_df['psi'].eq(0) &
+        ica_df['phi'].eq(0) &
+        ica_df['tilt'].eq(0) &
+        ica_df['mag'].eq(0) &
+        ica_df['inc'].eq(90)
+    )
+    columns_to_null = ica_df.columns.drop('timestamp')
+    ica_df.loc[bad_compass, columns_to_null] = np.nan
 
     
     # Convert wind in cartesian components into polar components
@@ -590,6 +597,15 @@ def rotate_vaisala_winds(buoy_designation, wind_filename, ica_filename):
     radOffset_unwrap = radOffset_unwrap[radOffset_inds]
     ica_df = ica_df.iloc[radOffset_inds].reset_index(drop=True)
 
+    # The compass headings must cover the wind samples. Outside the compass
+    # record np.interp would hold the first/last heading, silently rotating
+    # every wind sample by one unrelated heading.
+    if ((len(ica_dates) == 0) or (max(ica_dates) < min(wind_dates))
+            or (min(ica_dates) > max(wind_dates))):
+        print('Compass data in ' + os.path.basename(ica_filename) + ' does not overlap the winds in '
+              + os.path.basename(wind_filename) + '; skipping these winds.')
+        return None
+
 
     # Interpolate the compass radian offset from the compass
     # time onto the wind time
@@ -641,16 +657,18 @@ def process_wind_files(buoy_designation, windpaths, compasspaths):
             continue
         else:
             temp_df = rotate_vaisala_winds(buoy_designation, windpaths[ind], compasspaths[ind])
-        
+        if temp_df is None:
+            continue
+
         if wind_df is None:
             wind_df = temp_df.copy()
         else:
             wind_df = pd.concat([wind_df, temp_df]).reset_index(drop=True)
-    wind_df = wind_df.sort_values(by='time').reset_index(drop=True)    
-        
+
     if wind_df is None:
         print('No wind and/or compass data found.')
         return None, None
+    wind_df = wind_df.sort_values(by='time').reset_index(drop=True)
     
     # Rename columns
     wind_df_sensors = ['ws','wu','wv','gu', 
@@ -688,12 +706,12 @@ def process_wind_files(buoy_designation, windpaths, compasspaths):
     ############################################################
     # Average the data
     averaging_window = (5 - 1.5*(0.5)) * 60
-    wind_varnames = ['eastward_wind', 'northward_wind', 
+    # Wind speed is the scalar mean of the sampled speeds. The magnitude of the
+    # vector-mean components is biased low whenever the direction (or the
+    # buoy heading) varies within a burst, which it does on a moving buoy.
+    wind_varnames = ['wind_speed', 'eastward_wind', 'northward_wind',
                      'wind_speed_of_gust', 'air_temperature']
     wind_meandf = average_datadf(wind_df, wind_varnames, averaging_window)
-    # Use the averaged eastward and northward wind components to calculate wind speed and direction
-    wind_meandf['wind_speed'] = np.sqrt(wind_meandf['eastward_wind']**2 + 
-                                        wind_meandf['northward_wind']**2)
     # Calculate wind direction from the averaged wind components
     # Note, these are true eastward and northward components, not in instrument coordinates
     [R, THETA] = cart2pol(wind_meandf['eastward_wind'], wind_meandf['northward_wind'])
@@ -1104,20 +1122,7 @@ def load_latest_file(buoy_designation, savedir, latest_date=None):
             met_latest.loc[:,'northward_wind'+qc_col] = met_latest.loc[:,'wind_speed'+qc_col]
             met_latest.loc[:,'wind_speed_of_gust'+qc_col] = 9*np.ones(len(uwind))
     
-    # Backward compatibility for previously written files that used
-    # eastward_wind_speed_* / northward_wind_speed_* QC names.
-    legacy_qc_rename = {}
-    for col in met_latest.columns:
-        if col.startswith('eastward_wind_speed_qc_'):
-            new_col = col.replace('eastward_wind_speed_qc_', 'eastward_wind_qc_')
-            if new_col not in met_latest.columns:
-                legacy_qc_rename[col] = new_col
-        elif col.startswith('northward_wind_speed_qc_'):
-            new_col = col.replace('northward_wind_speed_qc_', 'northward_wind_qc_')
-            if new_col not in met_latest.columns:
-                legacy_qc_rename[col] = new_col
-    if len(legacy_qc_rename) > 0:
-        met_latest = met_latest.rename(columns=legacy_qc_rename)
+    
             
             
     required_vars = ['air_pressure_at_mean_sea_level', 'air_temperature',
@@ -1198,76 +1203,45 @@ def get_filelists(buoy_designation, basedir, start_date, end_date):
 
     #######################################################
     # Restrict the files to just the time range of interest
-    
-    # Met files
-    if start_date is not None:
-        met_fileinds = np.where([(start_date <= filedate)
-                                 for filedate in met_filedates])[0]
-        metfiles = [metfiles[ind] for ind in met_fileinds]
-        met_filedates = [met_filedates[ind] for ind in met_fileinds]
-        
-        # Wind and compass files
-        wind_fileinds = np.where([(start_date <= filedate) 
-                                  for filedate in wind_filedates])[0]
-        compass_fileinds = np.where([(start_date <= filedate)
-                                     for filedate in compass_filedates])[0]
+    def in_range(filedate):
+        return (((start_date is None) or (start_date <= filedate)) and
+                ((end_date is None) or (filedate <= end_date)))
 
-    if end_date is not None:
-        met_fileinds = np.where([(met_filedates[ind] <= end_date)
-                                 for ind in range(len(met_filedates))])[0]
-        metfiles = [metfiles[ind] for ind in met_fileinds]
-        met_filedates = [met_filedates[ind] for ind in met_fileinds]
+    def restrict(files, filedates):
+        keep = [ind for ind in range(len(files)) if in_range(filedates[ind])]
+        return [files[ind] for ind in keep], [filedates[ind] for ind in keep]
 
-        wind_fileinds = np.where([(wind_filedates[ind] <= end_date) 
-                                  for ind in range(len(wind_filedates))])[0]
-        compass_fileinds = np.where([(compass_filedates[ind] <= end_date)
-                                     for ind in range(len(compass_filedates))])[0]
+    metfiles, met_filedates = restrict(metfiles, met_filedates)
+    windfiles, wind_filedates = restrict(windfiles, wind_filedates)
+    compassfiles, compass_filedates = restrict(compassfiles, compass_filedates)
+    shortradfiles, shortrad_filedates = restrict(shortradfiles, shortrad_filedates)
+    longradfiles, longrad_filedates = restrict(longradfiles, longrad_filedates)
 
-    windfiles = [windfiles[ind] for ind in wind_fileinds]
-    compassfiles = [compassfiles[ind] for ind in compass_fileinds]
+    # Identify the min and max file dates across all instruments
+    all_filedates = (met_filedates + wind_filedates + compass_filedates
+                     + shortrad_filedates + longrad_filedates)
+    mindate = min(all_filedates, default=start_date)
+    maxdate = max(all_filedates, default=end_date)
 
-    wind_filedates = [wind_filedates[ind] for ind in wind_fileinds]
-    compass_filedates = [compass_filedates[ind] for ind in compass_fileinds]
+    # Align every instrument's file list on the same daily date range, with
+    # None where an instrument has no file for that day. Index ii of each list
+    # is then the file for file_daterange[ii], so the wind and compass files
+    # for the same day line up and can be paired by position.
+    file_daterange = [date.to_pydatetime() for date in
+                      pd.date_range(start=mindate, end=maxdate, freq='D')]
 
-    # Short and longwave rad files
+    def align(files, filedates):
+        files_bydate = dict(zip(filedates, files))
+        return [files_bydate.get(date) for date in file_daterange]
+
+    metfiles = align(metfiles, met_filedates)
+    windfiles = align(windfiles, wind_filedates)
+    compassfiles = align(compassfiles, compass_filedates)
     if shortraddir is not None:
-        shortrad_fileinds = np.where([((start_date <= filedate) and (end_date >= filedate))
-                                      for filedate in shortrad_filedates])[0]
-        shortradfiles = [shortradfiles[ind] for ind in shortrad_fileinds]
-        shortrad_filedates = [shortrad_filedates[ind] for ind in shortrad_fileinds]
+        shortradfiles = align(shortradfiles, shortrad_filedates)
     if longraddir is not None:
-        longrad_fileinds = np.where([((start_date <= filedate) and (end_date >= filedate)) 
-                                     for filedate in longrad_filedates])[0]
-        longradfiles = [longradfiles[ind] for ind in longrad_fileinds]
-        longrad_filedates = [longrad_filedates[ind] for ind in longrad_fileinds]
-    
-    
-    # Identify the min and max file ranges
-    mindate = min([min(met_filedates, default=pd.NaT), 
-                   min(wind_filedates, default=pd.NaT), min(compass_filedates, default=pd.NaT),
-                   min(shortrad_filedates, default=pd.NaT), min(longrad_filedates, default=pd.NaT)])
-    maxdate = max([max(met_filedates, default=pd.NaT), 
-                   max(wind_filedates, default=pd.NaT), max(compass_filedates, default=pd.NaT),
-                   max(shortrad_filedates, default=pd.NaT), max(longrad_filedates, default=pd.NaT)])
-    if mindate is pd.NaT:
-        mindate = start_date
-    if maxdate is pd.NaT:
-        maxdate = end_date
-    
-    # Use the file min and max dates to build out a 
-    # file date range, and append any files
-    # that are in that range
-    file_daterange = pd.date_range(start=mindate, end=maxdate, freq='D')
-    for dateind in range(0,len(file_daterange)):
-        if file_daterange[dateind] not in met_filedates:
-            metfiles.insert(dateind,None)
-            windfiles.insert(dateind,None)
-            compassfiles.insert(dateind,None)  
-        if (shortraddir is not None) and (file_daterange[dateind] not in shortrad_filedates):
-            shortradfiles.insert(dateind,None)
-        if (longraddir is not None) and (file_daterange[dateind] not in longrad_filedates):
-            longradfiles.insert(dateind,None)
-            
+        longradfiles = align(longradfiles, longrad_filedates)
+
     return (metdir, winddir, compassdir, shortraddir, longraddir,
             metfiles, windfiles, compassfiles, shortradfiles, longradfiles)
 
@@ -1508,6 +1482,7 @@ def make_new_met_xarray(buoy_designation, buoy_name,
     xr_new['wind_speed'].attrs["standard_name"] = 'wind_speed'
     xr_new['wind_speed'].attrs["standard_name_url"] = 'https://mmisw.org/ont/cf/parameter/wind_speed'
     xr_new['wind_speed'].attrs["description"] = 'magnitude of the horizontal wind velocity'
+    xr_new['wind_speed'].attrs["comment"] = 'scalar mean of the wind speeds sampled during each burst'
     xr_new['wind_speed'].attrs["units"] = 'm * s^-1'
     xr_new['wind_speed'].attrs["missing_value"] = fillVal 
     xr_new['wind_speed'].attrs["_FillValue"] = fillVal 
@@ -1552,6 +1527,7 @@ def make_new_met_xarray(buoy_designation, buoy_name,
     xr_new['wind_from_direction'].attrs["standard_name"] = 'wind_from_direction'
     xr_new['wind_from_direction'].attrs["standard_name_url"] = 'https://mmisw.org/ont/cf/parameter/wind_from_direction'
     xr_new['wind_from_direction'].attrs["description"] = 'direction that the wind is blowing from, measured as positive clockwise from due north'
+    xr_new['wind_from_direction'].attrs["comment"] = 'direction of the vector-mean wind over each burst, after rotating each sample by the buoy compass heading and magnetic declination'
     xr_new['wind_from_direction'].attrs["units"] = 'degrees'
     xr_new['wind_from_direction'].attrs["missing_value"] = fillVal 
     xr_new['wind_from_direction'].attrs["_FillValue"] = fillVal 
@@ -1603,7 +1579,9 @@ def met_qc_process(buoy_designation, met_qc, datatime):
     fillVal = -555
     met_qc_xr = xr.Dataset()
     
-    met_qc[met_qc.isna()] = fillVal
+    # QC flags that are absent (e.g. rows where the sensor had no data
+    # at all after merging the met/wind/rad streams) are QARTOD MISSING (9)
+    met_qc = met_qc.fillna(9)
     met_qc_xr.attrs['_FillValue'] = fillVal
 
     met_qc_xr['time'] = xr.DataArray(datatime, dims='time')
@@ -1877,9 +1855,18 @@ def process_data_wrapper(buoy_designation, startDate=None, endDate=None, log=Non
 
     met_data, met_qc = process_met_files(buoy_designation,
                                          [os.path.join(metdir, file) for file in metfiles if file is not None])
-    wind_data, wind_qc = process_wind_files(buoy_designation, 
-                                            [os.path.join(winddir, file) for file in windfiles if file is not None],
-                                            [os.path.join(compassdir, file) for file in compassfiles if file is not None])
+    # Pair the wind and compass files by date: a day's winds can only be
+    # rotated with that same day's compass headings. (Dropping the missing
+    # days from each list separately shifts one list against the other.)
+    windpaths = []
+    compasspaths = []
+    for windfile, compassfile in zip(windfiles, compassfiles):
+        if (windfile is not None) and (compassfile is not None):
+            windpaths.append(os.path.join(winddir, windfile))
+            compasspaths.append(os.path.join(compassdir, compassfile))
+        elif windfile is not None:
+            print('No compass file to rotate the winds in ' + windfile + '; skipping it.')
+    wind_data, wind_qc = process_wind_files(buoy_designation, windpaths, compasspaths)
     rad_data, rad_qc = process_rad_files(buoy_designation, 
                                          [os.path.join(shortraddir, file) if file is not None else None 
                                           for file in shortradfiles if file is not None], 
@@ -1925,25 +1912,28 @@ def process_data_wrapper(buoy_designation, startDate=None, endDate=None, log=Non
         latest_met = met_latest.loc[:, merged_met.columns].copy()
         latest_qc = met_latest.loc[:, merged_qc.columns].copy()
 
-        finalmet_df = (pd.concat([latest_met, merged_met])
-                       .reset_index(drop=True).sort_values(by='time'))
-        final_inds = finalmet_df.index
-        finalmet_qcdf = (pd.concat([latest_qc, merged_qc])
-                         .reset_index(drop=True).loc[final_inds,:]
-                         .reset_index(drop=True))
+        finalmet_df = pd.concat([latest_met, merged_met]).reset_index(drop=True)
+        finalmet_qcdf = pd.concat([latest_qc, merged_qc]).reset_index(drop=True)
     else:
-        finalmet_df = merged_met.copy().reset_index(drop=True).sort_values(by='time')
-        final_inds = finalmet_df.index
-        finalmet_qcdf = (merged_qc.copy()
-                         .reset_index(drop=True).loc[final_inds,:]
-                         .reset_index(drop=True))
+        finalmet_df = merged_met.copy().reset_index(drop=True)
+        finalmet_qcdf = merged_qc.copy().reset_index(drop=True)
+
+    # Where a timestamp appears in both the existing file and the newly
+    # processed data, keep the newly processed row. Then sort by time
+    # (stable sort), applying the same row order to the data and the QC
+    # flags so they stay aligned, and reset the index so that labels
+    # match positions.
+    keep_rows = ~finalmet_df['time'].duplicated(keep='last')
+    final_inds = finalmet_df.loc[keep_rows, 'time'].sort_values(kind='stable').index
+    finalmet_df = finalmet_df.loc[final_inds, :].reset_index(drop=True)
+    finalmet_qcdf = finalmet_qcdf.loc[final_inds, :].reset_index(drop=True)
 
     for col in finalmet_df.columns:
         if 'time' in col:
             continue
         naninds = finalmet_df[col].isna()
         if any(naninds):
-            finalmet_df.loc[np.where(naninds)[0],col] = -555
+            finalmet_df.loc[naninds, col] = -555
 
 
     buoy_lat = nemo_deps[0]['latitude']
