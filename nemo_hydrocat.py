@@ -75,7 +75,7 @@ def read_hydrocat_seabirdcnv(hydrocat_file):
     if '.cnv' not in hydrocat_file:
         print('File is not a .cnv file. Cannot read with seabird function.')
         return None
-    inst_data = sb_id.cnv_to_instrument_data(filepath=hydrocat_file)
+    inst_data = nemo_funcs.read_seabird_cnv(hydrocat_file)
     inst_vars = inst_data.measurements.keys()
     inst_df = inst_data._to_dataframe()
     sample_rate = inst_data.interval_s
@@ -451,6 +451,7 @@ def nemo_hydrocat_wrapper(nemo_name, deployment_name, instrument_name='hydrocat'
     # fractional_saturation_of_oxygen_in_sea_water
     hcat_std = pd.DataFrame()
     instrument_info = {}
+    drift_corrected = False
 
 
     if status == 'recovered':
@@ -483,19 +484,13 @@ def nemo_hydrocat_wrapper(nemo_name, deployment_name, instrument_name='hydrocat'
         else:
             raise KeyError('Recovered HydroCat dataframe missing timestamp/date columns.')
         
-        # Apply time drift correction if necessary
-        if instrument_info.get('time_drift_secs', False):
-            drift_seconds = instrument_info.get('time_drift_secs', 0)
-            inst_start_time = datetime.datetime.strptime(instrument_info.get('start_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('start_time', None) else None
-            inst_end_time = datetime.datetime.strptime(instrument_info.get('end_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('end_time', None) else None
-            timerange = (inst_end_time - inst_start_time).total_seconds() if inst_start_time and inst_end_time else 0
-            drift_rate = drift_seconds / timerange if timerange > 0 else 0
-            print(f'   Applying time drift correction of {drift_seconds} seconds over {timerange} seconds ({drift_rate} seconds per second).')
-            # Apply a linear drift correction across the time range of the data
-            sample_time = sample_time - pd.to_timedelta(drift_rate * (sample_time - inst_start_time).dt.total_seconds(), unit='s')
+        # Keep the uncorrected instrument clock, then apply the linear clock drift correction
+        instrument_clock_time = sample_time
+        sample_time, drift_corrected = nemo_deployments.apply_clock_drift(
+            sample_time, instrument_info, start_deployment, end_deployment)
 
         hcat_std['sample_time'] = sample_time
-        hcat_std['instrument_timestamp'] = sample_time
+        hcat_std['instrument_timestamp'] = instrument_clock_time
         hcat_std['record_number'] = np.arange(len(hcat_rawdf))
         hcat_std['sea_water_temperature'] = hcat_rawdf['sea_water_temperature'].to_numpy()
         hcat_std['sea_water_electrical_conductivity'] = hcat_rawdf['sea_water_electrical_conductivity'].to_numpy()
@@ -623,7 +618,8 @@ def nemo_hydrocat_wrapper(nemo_name, deployment_name, instrument_name='hydrocat'
                  'Depth': depth,
                  "institution_info": deployment_info.get('institution_info', {}),
                  'InstrumentType': 'hcat',
-                 "InstrumentInfo": instrument_info
+                 "InstrumentInfo": instrument_info,
+                 'DriftCorrected': drift_corrected
     }
 
     # Loop through all the physical variables, and round to the nearest 6 decimal places for consistency with the line-parsing method.

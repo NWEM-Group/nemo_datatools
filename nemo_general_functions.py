@@ -164,6 +164,92 @@ def get_mpkpaths(buoy_name, status=None):
     return basedir, datadir, savedir
 
 
+def _read_cnv_with_corrected_nvalues(filepath, sb_id):
+    """
+    Read a .cnv whose '# nvalues' header doesn't match its data lines, via a
+    temporary copy with the header corrected. Re-raises the original error
+    when the count is not the problem.
+    """
+
+    import os
+    import re
+    import tempfile
+
+    with open(filepath, encoding='utf-8', errors='replace') as f:
+        lines = f.readlines()
+    end_index = next((ii for ii, line in enumerate(lines) if line.startswith('*END*')), None)
+    n_data = sum(1 for line in lines[end_index + 1:] if line.strip()) if end_index is not None else None
+    header_index = next((ii for ii, line in enumerate(lines) if re.match(r'#\s*nvalues\s*=', line)), None)
+    if n_data is None or header_index is None:
+        raise
+    n_header = int(lines[header_index].split('=')[1].split()[0])
+    if n_header == n_data:
+        raise
+
+    print(f'   {os.path.basename(filepath)}: header says {n_header} values but the file has '
+          f'{n_data} data lines; reading with the count corrected.')
+    lines[header_index] = f'# nvalues = {n_data}\n'
+    fd, tmp_path = tempfile.mkstemp(suffix='.cnv')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.writelines(lines)
+        return sb_id.cnv_to_instrument_data(filepath=tmp_path)
+    finally:
+        os.remove(tmp_path)
+
+
+def read_seabird_cnv(filepath):
+    """
+    Read a Sea-Bird .cnv file with seabirdscientific, on either its 2.x or
+    3.x API. Returns an object with the 2.x InstrumentData interface the
+    instrument readers use:
+
+        measurements[name].description / .units   per CNV column (e.g. 'tv290C')
+        _to_dataframe()                             one column per CNV column
+        interval_s                                  sample interval (s)
+        start_time                                  datetime of the first sample
+
+    seabirdscientific 3.x returns an xarray Dataset instead (variable attrs
+    long_name/units; global attrs sample_interval/start_time), which is
+    wrapped here.
+    """
+
+    import datetime
+    from types import SimpleNamespace
+    import pandas as pd
+    import seabirdscientific.instrument_data as sb_id
+
+    try:
+        inst_data = sb_id.cnv_to_instrument_data(filepath=filepath)
+    except ValueError:
+        # seabirdscientific 3.x fails when the header's nvalues doesn't match
+        # the number of data lines (e.g. a file trimmed by hand); 2.x
+        # tolerated it. Retry on a temporary copy with nvalues corrected.
+        inst_data = _read_cnv_with_corrected_nvalues(filepath, sb_id)
+    if hasattr(inst_data, 'measurements'):
+        return inst_data  # seabirdscientific 2.x
+
+    dataset = inst_data
+    measurements = {
+        name: SimpleNamespace(label=name,
+                              description=str(dataset[name].attrs.get('long_name', '')),
+                              units=str(dataset[name].attrs.get('units', '')))
+        for name in dataset.data_vars
+    }
+    start_time = dataset.attrs.get('start_time')
+    if start_time is not None and not isinstance(start_time, datetime.datetime):
+        start_time = pd.Timestamp(str(start_time)).to_pydatetime()
+    interval = dataset.attrs.get('sample_interval')
+
+    def to_dataframe():
+        return pd.DataFrame({name: dataset[name].values for name in dataset.data_vars})
+
+    return SimpleNamespace(measurements=measurements,
+                           _to_dataframe=to_dataframe,
+                           interval_s=float(interval) if interval is not None else None,
+                           start_time=start_time)
+
+
 def get_datalocations(buoy_name, deployment_name, inst_type, status=None):
 
     import os
@@ -344,7 +430,8 @@ def make_ctd_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
     import os
     import numpy as np
     import datetime
-    
+    import nemo_deployments
+
     #######
     # Extract out the lander information
     
@@ -379,7 +466,11 @@ def make_ctd_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
         dataset.latitude = str(np.round(lat,6)) + 'N'
         dataset.longitude = str(np.round(lon,6)) + 'E'
         dataset.buoy_depth = str(depth) + 'm'
-        dataset.insturment_depth = str(instrument_info.get('depth', '')) + 'm'
+        inst_depth = instrument_info.get('instrument_depth', instrument_info.get('depth'))
+        inst_depth = '' if inst_depth is None else str(inst_depth)
+        # 'insturment_depth' (sic) is kept for existing ERDDAP configurations
+        dataset.insturment_depth = inst_depth + 'm'
+        dataset.instrument_depth = inst_depth + 'm'
         dataset.infoUrl = info_url
         dataset.institution = institution_info.get('institution', '')
 
@@ -411,8 +502,9 @@ def make_ctd_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
 
         dataset.mooring_diagram_baseurl = nemo_info.get('mooring_diagram_base', '')
         dataset.mooring_diagram_url = nemo_info.get('mooring_diagram_base', '') + deployment_name + '_mooring_diagram_final.pdf'
-        dataset.time_drift_seconds = instrument_info.get('time_drift_seconds', '')
-        dataset.time_drift_description = 'Number of seconds that the instrument clock drifted from UTC time during the deployment. This is calculated by comparing the instrument clock to the GPS time at the start and end of the deployment. Positive values indicate that the instrument clock was ahead of UTC time, while negative values indicate that the instrument clock was behind UTC time.'
+        # Instrument clock times and drift, where known in the deployment info
+        dataset.setncatts(nemo_deployments.instrument_time_attributes(
+            instrument_info, drift_corrected=nemo_info.get('DriftCorrected', False)))
 
 
         #############################################
@@ -605,6 +697,11 @@ def make_ctd_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
         chl[:] = sbe_df['mass_concentration_of_chlorophyll_a_in_sea_water'].fillna(fillVal).to_numpy().squeeze()
         turb[:] = sbe_df['sea_water_turbidity'].fillna(fillVal).to_numpy().squeeze()
 
+        # Carbonate-system proxies (only when the caller calculated them, e.g. SBE37)
+        if nemo_info.get('oa_proxy') is not None:
+            import coastal_OA_proxy_functions as oa_proxy
+            oa_proxy.write_proxy_netcdf_variables(dataset, nemo_info, sbe_df, fillVal)
+
 
         ####################
         # QARTOD variables #
@@ -683,7 +780,8 @@ def make_thermistor_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
     import os
     import numpy as np
     import datetime
-    
+    import nemo_deployments
+
     #######
     # Extract out the lander information
     
@@ -718,7 +816,11 @@ def make_thermistor_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
         dataset.latitude = str(np.round(lat,6)) + 'N'
         dataset.longitude = str(np.round(lon,6)) + 'E'
         dataset.buoy_depth = str(depth) + 'm'
-        dataset.insturment_depth = str(instrument_info.get('depth', '')) + 'm'
+        inst_depth = instrument_info.get('instrument_depth', instrument_info.get('depth'))
+        inst_depth = '' if inst_depth is None else str(inst_depth)
+        # 'insturment_depth' (sic) is kept for existing ERDDAP configurations
+        dataset.insturment_depth = inst_depth + 'm'
+        dataset.instrument_depth = inst_depth + 'm'
         dataset.infoUrl = info_url
         dataset.institution = institution_info.get('institution', '')
 
@@ -750,8 +852,9 @@ def make_thermistor_netCDF(nemo_info, savedir, sbe_df, sbe_qcdf=None):
 
         dataset.mooring_diagram_baseurl = nemo_info.get('mooring_diagram_base', '')
         dataset.mooring_diagram_url = nemo_info.get('mooring_diagram_base', '') + deployment_name + '_mooring_diagram_final.pdf'
-        dataset.time_drift_seconds = instrument_info.get('time_drift_seconds', '')
-        dataset.time_drift_description = 'Number of seconds that the instrument clock drifted from UTC time during the deployment. This is calculated by comparing the instrument clock to the GPS time at the start and end of the deployment. Positive values indicate that the instrument clock was ahead of UTC time, while negative values indicate that the instrument clock was behind UTC time.'
+        # Instrument clock times and drift, where known in the deployment info
+        dataset.setncatts(nemo_deployments.instrument_time_attributes(
+            instrument_info, drift_corrected=nemo_info.get('DriftCorrected', False)))
 
 
         #############################################

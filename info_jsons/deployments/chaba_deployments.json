@@ -15,6 +15,248 @@
     "ror": "https://ror.org/01a258x16"
   },
   "deployments": {
+    "chaba20a": {
+      "start": "2020-06-28T19:02:00Z",
+      "status": "recovered",
+      "latitude": 47.96758,
+      "longitude": -124.96,
+      "depth": 104,
+      "end": "2020-09-26T22:20:00Z"
+    },
+    "chaba21a": {
+      "start": "2021-06-17T15:51:00Z",
+      "status": "recovered",
+      "latitude": 47.96583,
+      "longitude": -124.9573,
+      "depth": 102,
+      "end": "2021-09-28T21:30:00Z"
+    },
+    "chaba22a": {
+      "start": "2022-05-03T19:25:00Z",
+      "status": "recovered",
+      "latitude": 47.957666,
+      "longitude": -124.790717,
+      "depth": 100,
+      "end": "2022-10-10T17:40:00Z",
+      "instruments": {
+        "ctd/1": {
+          "model": "WQM",
+          "sn": "145",
+          "instrument_depth": 1.5,
+          "notes": "Reconstructred from Chaba Controller Realtime Polling",
+          "start_time": "2022-05-02T12:00:00Z"
+        },
+        "ctd/2": {
+          "model": "SeapHOx",
+          "sn": "1101",
+          "instrument_depth": 1.5,
+          "start_time": "2022-05-02T12:00:00Z"
+        },
+        "ctd/3": {
+          "model": "SBE56",
+          "sn": "7330",
+          "instrument_depth": 5.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:09:29Z"
+        },
+        "ctd/4": {
+          "model": "SBE56",
+          "sn": "7331",
+          "instrument_depth": 10.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:56:14Z"
+        },
+        "ctd/5": {
+          "model": "SBE56",
+          "sn": "7332",
+          "instrument_depth": 20.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:47:49Z"
+        },
+        "ctd/6": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "399",
+          "instrument_depth": 25.0,
+          "notes": "Lost at sea",
+          "start_time": "2022-05-02T12:00:00Z"
+        },
+        "ctd/7": {
+          "model": "seafet",
+          "sn": "242",
+          "instrument_depth": 45.0,
+          "notes": "Lost at sea",
+          "start_time": "2022-05-02T12:00:00Z"
+        },
+        "ctd/8": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "12325",
+          "instrument_depth": 46.0,
+          "start_time": "2022-05-02T12:00:40Z",
+          "end_time": "2022-10-12T01:30:38Z"
+        },
+        "ctd/9": {
+          "model": "SBE56",
+          "sn": "7333",
+          "instrument_depth": 50.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:34:37Z"
+        },
+        "ctd/10": {
+          "model": "SBE39",
+          "sn": "5101",
+          "instrument_depth": 60.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-22T22:02:34Z",
+          "instrument_end_time": "2024-10-22T22:02:31Z",
+          "time_drift_secs": 63158397.0
+        },
+        "ctd/11": {
+          "model": "SBE56",
+          "sn": "7334",
+          "instrument_depth": 70.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:41:03Z"
+        },
+        "ctd/12": {
+          "model": "SBE56",
+          "sn": "7336",
+          "instrument_depth": 80.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:51:43Z"
+        },
+        "ctd/13": {
+          "model": "SBE44",
+          "sn": "57",
+          "instrument_depth": 83.2,
+          "start_time": "2022-05-02T12:00:00Z"
+        },
+        "ctd/14": {
+          "model": "SeapHOx",
+          "sn": "130",
+          "instrument_depth": 85.0,
+          "start_time": "2022-05-02T12:00:00Z",
+          "end_time": "2022-10-11T23:06:36Z"
+        }
+      }
+    },
+    "chaba23a": {
+      "start": "2023-05-03T17:43:00Z",
+      "status": "recovered",
+      "latitude": 47.965,
+      "longitude": -124.95,
+      "depth": 103,
+      "end": "2023-09-23T21:15:00Z",
+      "instruments": {
+        "ctd/1": {
+          "model": "HydroCat-EP",
+          "sn": "30737",
+          "instrument_depth": 1.5,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-29T23:08:00Z",
+          "instrument_end_time": "2024-10-29T23:08:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/2": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "24098",
+          "instrument_depth": 25.0,
+          "start_time": "2023-05-02T13:47:00Z",
+          "end_time": "2024-10-24T04:54:00Z",
+          "instrument_end_time": "2024-10-24T04:54:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/3": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "12325",
+          "instrument_depth": 46.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-11-01T20:31:00Z",
+          "instrument_end_time": "2024-11-01T20:31:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/4": {
+          "model": "SBE39",
+          "sn": "5101",
+          "instrument_depth": 60.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-11-01T22:09:00Z",
+          "instrument_end_time": "2024-11-01T22:09:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/5": {
+          "model": "SBE56",
+          "sn": "7330",
+          "instrument_depth": 5.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-24T00:15:00Z",
+          "instrument_end_time": "2024-10-24T00:15:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/6": {
+          "model": "SBE56",
+          "sn": "7331",
+          "instrument_depth": 10.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-24T00:19:00Z",
+          "instrument_end_time": "2024-10-24T00:19:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/7": {
+          "model": "SBE56",
+          "sn": "7332",
+          "instrument_depth": 20.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-24T00:19:00Z",
+          "instrument_end_time": "2024-10-24T00:19:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/8": {
+          "model": "SBE56",
+          "sn": "7333",
+          "instrument_depth": 50.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-30T22:36:00Z",
+          "instrument_end_time": "2024-10-30T22:34:00Z",
+          "time_drift_secs": -120.0
+        },
+        "ctd/9": {
+          "model": "SBE56",
+          "sn": "7334",
+          "instrument_depth": 60.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-24T00:24:00Z",
+          "instrument_end_time": "2024-10-24T00:24:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/10": {
+          "model": "SBE56",
+          "sn": "7336",
+          "instrument_depth": 70.0,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-24T00:12:00Z",
+          "instrument_end_time": "2024-10-24T00:12:00Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/11": {
+          "model": "SBE56",
+          "sn": "8638",
+          "instrument_depth": 1.5,
+          "start_time": "2024-04-29T12:00:00Z",
+          "end_time": "2024-10-30T22:39:00Z",
+          "instrument_end_time": "2024-10-30T22:38:00Z",
+          "time_drift_secs": -60.0
+        },
+        "ctd/12": {
+          "model": "SeapHOx",
+          "sn": "129",
+          "instrument_depth": 85.0,
+          "start_time": "2024-05-01T13:47:00Z",
+          "end_time": "2024-10-22T16:25:00Z",
+          "instrument_end_time": "2024-10-22T16:46:00Z",
+          "time_drift_secs": 1260.0
+        }
+      }
+    },
     "chaba24a": {
       "start": "2024-05-03T16:03:00Z",
       "end": "2024-10-22T17:05:00Z",
@@ -123,7 +365,7 @@
           "time_drift_secs": -14.0
         },
         "ctd/12": {
-          "model": "SeaPHOX",
+          "model": "SeapHOx",
           "sn": "129",
           "instrument_depth": 85.0,
           "start_time": "2024-05-01T13:47:00Z",
@@ -235,7 +477,7 @@
           "start_time": "2025-04-19T01:25:02Z"
         },
         "ctd/12": {
-          "model": "SeaPHOX",
+          "model": "SeapHOx",
           "sn": "129",
           "instrument_depth": 85.0,
           "notes": "Wrong pressure calibration loaded onto device, manually corrected to approximately correct pressure",
@@ -244,13 +486,152 @@
         }
       }
     },
-    "chaba23a": {
-      "start": "2023-05-03T17:43:00",
+    "chaba25b": {
+      "start": "2025-11-12T19:00:00Z",
+      "end": "2026-04-09T00:00:00Z",
       "status": "recovered",
       "latitude": 47.965,
+      "longitude": -124.955,
+      "depth": 100
+    },
+    "chaba26a": {
+      "start": "2026-05-04T19:00:00Z",
+      "status": "recovered",
+      "latitude": 47.96507,
+      "longitude": -124.950011,
+      "depth": 100,
+      "end": "2026-09-22T19:00:00Z",
+      "instruments": {
+        "ctd/1": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "28009",
+          "instrument_depth": 1.5,
+          "start_time": "2026-05-04T12:00:01Z",
+          "end_time": "2026-09-30T16:38:24Z",
+          "instrument_end_time": "2026-09-30T16:38:35Z",
+          "time_drift_secs": 11.0
+        },
+        "ctd/2": {
+          "model": "ecov2",
+          "sn": "10068",
+          "instrument_depth": 1.5,
+          "start_time": "2026-05-04T12:00:00Z"
+        },
+        "ctd/3": {
+          "model": "SBE37-ODO-IMP",
+          "sn": "12325",
+          "instrument_depth": 25.0,
+          "start_time": "2026-05-04T23:00:00Z"
+        },
+        "ctd/4": {
+          "model": "SBE44",
+          "sn": "28273",
+          "instrument_depth": 46.0,
+          "start_time": "2026-05-04T12:00:00Z"
+        },
+        "ctd/5": {
+          "model": "SBE56",
+          "sn": "7330",
+          "instrument_depth": 5.0,
+          "start_time": "2026-05-04T12:00:00Z",
+          "end_time": "2026-09-30T17:36:40Z",
+          "instrument_end_time": "2026-09-30T17:36:45Z",
+          "time_drift_secs": 5.0
+        },
+        "ctd/6": {
+          "model": "SBE56",
+          "sn": "7331",
+          "instrument_depth": 10.0,
+          "start_time": "2026-05-04T12:00:00Z",
+          "end_time": "2026-09-30T17:51:28Z",
+          "instrument_end_time": "2026-09-30T17:51:25Z",
+          "time_drift_secs": -3.0
+        },
+        "ctd/7": {
+          "model": "SBE56",
+          "sn": "7333",
+          "instrument_depth": 20.0,
+          "start_time": "2026-05-04T12:00:00Z"
+        },
+        "ctd/8": {
+          "model": "SBE56",
+          "sn": "7336",
+          "instrument_depth": 60.0,
+          "start_time": "2026-05-04T12:00:00Z",
+          "end_time": "2026-09-30T18:05:12Z",
+          "instrument_end_time": "2026-09-30T18:05:15Z",
+          "time_drift_secs": 3.0
+        },
+        "ctd/9": {
+          "model": "SBE56",
+          "sn": "13992",
+          "instrument_depth": 70.0,
+          "start_time": "2026-05-04T12:00:00Z",
+          "end_time": "2026-09-30T17:15:32Z",
+          "instrument_end_time": "2026-09-30T17:15:32Z",
+          "time_drift_secs": 0.0
+        },
+        "ctd/10": {
+          "model": "SeaPHOX",
+          "sn": "129",
+          "instrument_depth": 85.0,
+          "start_time": "2026-05-04T12:00:00Z"
+        }
+      }
+    },
+    "chaba26b": {
+      "start": "2026-09-23T00:09:00Z",
+      "end": null,
+      "status": "realtime",
+      "latitude": 47.9670,
       "longitude": -124.95,
-      "depth": 103,
-      "end": "2023-09-23T21:15:00"
+      "depth": 100,
+      "controller_id": "chaba1",
+      "instruments": {
+        "ctd/1": {
+          "realtime_id": "surfctd",
+          "model": "SBE37-ODO-SMP",
+          "sn": "28010",
+          "instrument_depth": 1.5,
+          "start_time": "2026-09-22T00:00:00Z",
+          "end_time": null,
+          "instrument_end_time": null,
+          "time_drift_secs": null,
+          "o2_unit": "mg/L"
+        },
+        "ctd/2": {
+          "realtime_id": "fluorometer",
+          "model": "ECOV2",
+          "sn": "2341",
+          "instrument_depth": 1.0,
+          "start_time": "2026-09-22T00:00:00Z",
+          "end_time": null,
+          "instrument_end_time": null,
+          "time_drift_secs": null
+        },
+        "ctd/3": {
+          "realtime_id": "imm-ctd1",
+          "model": "SBE37-ODO-IMP",
+          "sn": "24096",
+          "instrument_depth": 46.0,
+          "start_time": "2026-09-22T00:00:00Z",
+          "end_time": null,
+          "instrument_end_time": null,
+          "time_drift_secs": null,
+          "o2_unit": "mg/L"
+        },
+        "ctd/4": {
+          "realtime_id": "seaphox",
+          "model": "SeapHOx",
+          "sn": "129",
+          "instrument_depth": 85.0,
+          "start_time": "2026-09-22T00:00:00Z",
+          "end_time": null,
+          "instrument_end_time": null,
+          "time_drift_secs": null,
+          "o2_unit": "mg/L"
+        }
+      }
     }
   }
 }

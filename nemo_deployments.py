@@ -268,6 +268,258 @@ def _datetime_to_iso_utc_z(value):
     return parsed_value.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+
+##############################
+# Instrument clock times
+##############################
+
+def parse_utc_time(value):
+    """
+    A time from the deployment JSON (ISO 8601, e.g. '2022-10-11T23:09:29Z')
+    or a CSV as a naive UTC datetime. None for blank values.
+    """
+
+    parsed_value = _parse_csv_datetime(value)
+    if parsed_value is None:
+        return None
+    if parsed_value.tzinfo is not None:
+        parsed_value = parsed_value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return parsed_value
+
+
+def _drift_seconds(instrument_info):
+    """time_drift_secs as a float, or None when missing, blank or unreadable."""
+
+    drift = instrument_info.get('time_drift_secs') if isinstance(instrument_info, dict) else None
+    if drift is None or (isinstance(drift, str) and drift.strip() == ''):
+        return None
+    try:
+        return float(drift)
+    except (TypeError, ValueError):
+        return None
+
+
+def apply_clock_drift(sample_time, instrument_info, start_deployment=None, end_deployment=None):
+    """
+    Correct instrument clock times for a linear clock drift.
+
+    The drift (time_drift_secs; positive means the instrument clock was
+    ahead of UTC) is spread linearly from the instrument start_time to its
+    end_time. A missing start_time falls back to the deployment start, then
+    to the first sample; a missing end_time to the deployment end, then to
+    the last sample.
+
+    sample_time is a pandas Series or a list-like of datetimes. Returns
+    (corrected_times, applied): a Series with the same index for a Series,
+    otherwise a list of datetimes; applied is False when no correction was
+    made (no drift, or a zero-length time range), and the times are then
+    returned unchanged.
+    """
+
+    drift_seconds = _drift_seconds(instrument_info)
+    if not drift_seconds:
+        return sample_time, False
+
+    is_series = isinstance(sample_time, pd.Series)
+    times = pd.Series(pd.to_datetime(sample_time.to_numpy() if is_series else list(sample_time)))
+    if len(times) == 0:
+        return sample_time, False
+
+    inst_start_time = (parse_utc_time(instrument_info.get('start_time'))
+                       or start_deployment or times.min().to_pydatetime())
+    inst_end_time = (parse_utc_time(instrument_info.get('end_time'))
+                     or end_deployment or times.max().to_pydatetime())
+    timerange = (inst_end_time - inst_start_time).total_seconds()
+    if timerange <= 0:
+        print(f'   Instrument clock range {inst_start_time} to {inst_end_time} is not positive; '
+              'no time drift correction applied.')
+        return sample_time, False
+
+    drift_rate = drift_seconds / timerange
+    print(f'   Applying time drift correction of {drift_seconds} seconds over '
+          f'{timerange} seconds ({drift_rate} seconds per second).')
+    offsets = drift_rate * (times - pd.Timestamp(inst_start_time)).dt.total_seconds()
+    corrected = times - pd.to_timedelta(offsets, unit='s')
+
+    if is_series:
+        corrected.index = sample_time.index
+        return corrected, True
+    # Python datetimes hold microseconds, so round before converting
+    return [ii.to_pydatetime() for ii in corrected.dt.round('us')], True
+
+
+TIME_DRIFT_CORRECTION_NOTE = ('A linear clock drift correction has been applied to the time variable; '
+                              '{raw_variable} keeps the uncorrected instrument clock time.')
+
+
+def instrument_time_attributes(instrument_info, drift_corrected=False, raw_time_variable='instrument_time'):
+    """
+    netCDF global attributes for an instrument's clock times and drift,
+    from its deployment JSON record. Only values that are known are included.
+
+    Returns a dict of attribute name -> value:
+        instrument_start_time        clock start/sync time (start_time)
+        instrument_end_time          true UTC time when the clock was checked (end_time)
+        instrument_clock_end_time    instrument clock reading at that time (instrument_end_time)
+        time_drift_seconds           time_drift_secs
+        instrument_time_description  explanation of the above
+        time_drift_correction        only when drift_corrected is True
+    """
+
+    if not isinstance(instrument_info, dict):
+        return {}
+
+    attr_map = [
+        ('start_time', 'instrument_start_time'),
+        ('end_time', 'instrument_end_time'),
+        ('instrument_end_time', 'instrument_clock_end_time'),
+        ('time_drift_secs', 'time_drift_seconds'),
+    ]
+    attrs = {}
+    for json_field, attr_name in attr_map:
+        value = instrument_info.get(json_field)
+        if value is None or (isinstance(value, str) and value.strip() == ''):
+            continue
+        attrs[attr_name] = value if isinstance(value, (int, float)) else str(value).strip()
+
+    if len(attrs) > 0:
+        attrs['instrument_time_description'] = (
+            'instrument_start_time: UTC time when the instrument clock was started/synchronised. '
+            'instrument_end_time: true UTC time when the instrument clock was checked after recovery. '
+            'instrument_clock_end_time: what the instrument clock read at instrument_end_time. '
+            'time_drift_seconds: instrument clock drift over the deployment (instrument_clock_end_time minus '
+            'instrument_end_time); positive values mean the instrument clock was ahead of UTC.')
+    if drift_corrected:
+        attrs['time_drift_correction'] = TIME_DRIFT_CORRECTION_NOTE.format(raw_variable=raw_time_variable)
+
+    return attrs
+
+
+
+##############################
+# Deployment JSON ordering
+##############################
+
+BUOY_FIELD_ORDER = ['buoy_name', 'buoy_title', 'shorthand', 'info_url', 'target_depth',
+                    'mooring_diagram_base', 'institution_info']
+DEPLOYMENT_FIELD_ORDER = ['start', 'end', 'status', 'latitude', 'longitude', 'depth']
+INSTRUMENT_FIELD_ORDER = ['model', 'sn', 'instrument_depth', 'start_time', 'end_time',
+                          'instrument_end_time', 'time_drift_secs', 'notes']
+
+# Instrument clock fields every instrument of a recovered deployment carries
+# (null when not known), used for the clock drift correction
+RECOVERED_INSTRUMENT_TIME_FIELDS = ['start_time', 'end_time', 'instrument_end_time', 'time_drift_secs']
+
+
+def _order_fields(record, field_order, last_field=None):
+    """Return a copy of record with keys in field_order, then the rest, then last_field."""
+
+    ordered = {key: record[key] for key in field_order if key in record}
+    for key, value in record.items():
+        if key not in ordered and key != last_field:
+            ordered[key] = value
+    if last_field is not None and last_field in record:
+        ordered[last_field] = record[last_field]
+    return ordered
+
+
+def _instrument_sort_key(instrument_key_name):
+    """Order instruments as ctd/1, ctd/2, ..., adcp/1, ..., then anything else."""
+
+    key = str(instrument_key_name).lower()
+    type_name, _, number = key.partition('/')
+    type_rank = {'ctd': 0, 'adcp': 1}.get(type_name, 2)
+    return (type_rank, type_name, int(number) if number.isdigit() else float('inf'), key)
+
+
+def _complete_clock_fields(instrument_record):
+    """
+    Fill in the missing one of end_time, instrument_end_time and
+    time_drift_secs when the other two are known (in place):
+
+        time_drift_secs     = instrument_end_time - end_time
+        instrument_end_time = end_time + time_drift_secs
+        end_time            = instrument_end_time - time_drift_secs
+
+    Known values are never changed. Unreadable values are left alone.
+    Returns the name of the field that was filled, or None.
+    """
+
+    try:
+        end_time = parse_utc_time(instrument_record.get('end_time'))
+        instrument_end_time = parse_utc_time(instrument_record.get('instrument_end_time'))
+    except (TypeError, ValueError):
+        return None
+    drift_value = instrument_record.get('time_drift_secs')
+    drift = _drift_seconds(instrument_record)
+    if drift_value not in (None, '') and drift is None:
+        return None
+
+    if drift is None and end_time is not None and instrument_end_time is not None:
+        drift = (instrument_end_time - end_time).total_seconds()
+        instrument_record['time_drift_secs'] = int(drift) if float(drift).is_integer() else drift
+        return 'time_drift_secs'
+    if instrument_end_time is None and end_time is not None and drift is not None:
+        instrument_record['instrument_end_time'] = _datetime_to_iso_utc_z(
+            end_time + datetime.timedelta(seconds=drift))
+        return 'instrument_end_time'
+    if end_time is None and instrument_end_time is not None and drift is not None:
+        instrument_record['end_time'] = _datetime_to_iso_utc_z(
+            instrument_end_time - datetime.timedelta(seconds=drift))
+        return 'end_time'
+    return None
+
+
+def _order_deployment_info(deployment_info):
+    """
+    Put a buoy's deployment info into a consistent order: deployments sorted
+    by name, fields in a logical order, instruments as ctd/N then adcp/N.
+    Serial numbers are stored as text. When two of end_time,
+    instrument_end_time and time_drift_secs are known, the third is filled
+    in. Instruments of a recovered deployment always have the clock fields
+    (RECOVERED_INSTRUMENT_TIME_FIELDS), null when not known.
+    """
+
+    deployments = deployment_info.get('deployments', {})
+    ordered_deployments = {}
+    for deployment_name in sorted(deployments, key=lambda name: name.lower()):
+        deployment_data = deployments[deployment_name]
+        if not isinstance(deployment_data, dict):
+            ordered_deployments[deployment_name] = deployment_data
+            continue
+
+        instruments = deployment_data.get('instruments')
+        if isinstance(instruments, dict):
+            ordered_instruments = {}
+            for instrument_key_name in sorted(instruments, key=_instrument_sort_key):
+                instrument_record = instruments[instrument_key_name]
+                if isinstance(instrument_record, dict):
+                    instrument_record = dict(instrument_record)
+                    _complete_clock_fields(instrument_record)
+                    if deployment_data.get('status') == 'recovered':
+                        for time_field in RECOVERED_INSTRUMENT_TIME_FIELDS:
+                            instrument_record.setdefault(time_field, None)
+                    if instrument_record.get('sn') is not None:
+                        instrument_record['sn'] = str(instrument_record['sn']).strip()
+                    instrument_record = _order_fields(instrument_record, INSTRUMENT_FIELD_ORDER)
+                ordered_instruments[instrument_key_name] = instrument_record
+            deployment_data = dict(deployment_data, instruments=ordered_instruments)
+
+        ordered_deployments[deployment_name] = _order_fields(
+            deployment_data, DEPLOYMENT_FIELD_ORDER, last_field='instruments')
+
+    ordered_info = dict(deployment_info, deployments=ordered_deployments)
+    return _order_fields(ordered_info, BUOY_FIELD_ORDER, last_field='deployments')
+
+
+def save_deployment_info(buoy_name, deployment_info):
+    """Write a buoy's deployment JSON, in the standard order."""
+
+    with open(_get_deployment_json_path(buoy_name), 'w') as f:
+        json.dump(_order_deployment_info(deployment_info), f, indent=2)
+
+
+
 def instrument_key(instrument_name):
 
     if instrument_name is None:
@@ -522,12 +774,9 @@ def import_deployment_csv_to_json(buoy_name, deployment_name):
         raise ValueError(f"No instrument rows with valid names were found in {os.path.basename(csv_path)}.")
     
     deployment_info['deployments'][deployment_name]['instruments'] = imported_instruments
-    
-    json_path = _get_deployment_json_path(buoy_name)
-    with open(json_path, 'w') as f:
-        json.dump(deployment_info, f, indent=2)
-    
-    return deployment_info['deployments'][deployment_name]['instruments']
+    save_deployment_info(buoy_name, deployment_info)
+
+    return load_deployment_info(buoy_name)['deployments'][deployment_name]['instruments']
 
 
 
@@ -547,18 +796,7 @@ def add_deployment(buoy_name, deployment_key, deployment_data):
     deployment_data = _coerce_deployment_instrument_serial_numbers(deployment_data)
     
     deployment_info['deployments'][deployment_key] = deployment_data
-    deployment_info['deployments'] = dict(
-        sorted(
-            deployment_info['deployments'].items(),
-            key=lambda item: item[0].lower()
-        )
-    )
-    
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    json_path = os.path.join(script_dir, 'info_jsons', 'deployments', f'{buoy_name}_deployments.json')
-    
-    with open(json_path, 'w') as f:
-        json.dump(deployment_info, f, indent=2)
+    save_deployment_info(buoy_name, deployment_info)
 
 
 
@@ -576,18 +814,7 @@ def update_deployment(buoy_name, deployment_key, updates):
     updates = _coerce_deployment_instrument_serial_numbers(updates)
     
     deployment_info['deployments'][deployment_key].update(updates)
-    deployment_info['deployments'] = dict(
-        sorted(
-            deployment_info['deployments'].items(),
-            key=lambda item: item[0].lower()
-        )
-    )
-    
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    json_path = os.path.join(script_dir, 'info_jsons', 'deployments', f'{buoy_name}_deployments.json')
-    
-    with open(json_path, 'w') as f:
-        json.dump(deployment_info, f, indent=2)
+    save_deployment_info(buoy_name, deployment_info)
 
 
 

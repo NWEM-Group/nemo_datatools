@@ -82,7 +82,7 @@ def read_sbe56_nemo_dataframe(sbe56_file):
     sample_rate = find_sbe56_sample_rate(lines)
 
     sbe56_rawdf = pd.read_csv(sbe56_file, names=['timestamp', 'sea_water_temperature', 'data_flag'], 
-                              skiprows=startind, delim_whitespace=True, comment='#', engine='python')
+                              skiprows=startind, sep=r'\s+', comment='#', engine='python')
     
     sbe56_rawdf['timestamp'] = pd.to_datetime(ref_start + pd.to_timedelta(sbe56_rawdf['timestamp'], unit='D'))
 
@@ -103,7 +103,7 @@ def read_sbe56_nemo_lineparsing(sbe56_file):
     instrument_start_time = find_sbe56_instrument_start_time(lines)
     instrument_start_year = instrument_start_time.year
     ref_start = datetime.datetime(instrument_start_year, 1, 1, 0, 0, 0)
-    sample_rate = find_sbe56_sample_rate(sbe56_lines)
+    sample_rate = find_sbe56_sample_rate(lines)
 
     timestamp = []
     temper_degC = []
@@ -228,7 +228,7 @@ def _find_sbe56_files(datadir, nemo_name, deployment_name, serial_num=None, stat
 
 def _read_sbe56_temperature_only_cnv(sbe56_file):
     """Read recovered SBE56 CNV data when only time and temperature are available."""
-    inst_data = sb_id.cnv_to_instrument_data(filepath=sbe56_file)
+    inst_data = nemo_funcs.read_seabird_cnv(sbe56_file)
     inst_vars = inst_data.measurements.keys()
     inst_df = inst_data._to_dataframe()
     ref_start = datetime.datetime(inst_data.start_time.timetuple().tm_year, 1, 1, 0, 0, 0)
@@ -349,6 +349,7 @@ def nemo_sbe56_wrapper(nemo_name, deployment_name, instrument_name='sbe56', seri
     print(f'   Found {len(sbe56_files)} SBE56 file(s): {sbe56_files}')
 
     instrument_info = {}
+    drift_corrected = False
 
     # Read and concatenate all found files.
     # recovered: use seabird cnv parser; realtime: try dataframe parser, then line parser fallback.
@@ -407,19 +408,13 @@ def nemo_sbe56_wrapper(nemo_name, deployment_name, instrument_name='sbe56', seri
         else:
             raise KeyError('Recovered SBE56 dataframe missing timestamp/date columns.')
         
-        # Apply time drift correction if necessary
-        if instrument_info.get('time_drift_secs', False):
-            drift_seconds = instrument_info.get('time_drift_secs', 0)
-            inst_start_time = datetime.datetime.strptime(instrument_info.get('start_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('start_time', None) else None
-            inst_end_time = datetime.datetime.strptime(instrument_info.get('end_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('end_time', None) else None
-            timerange = (inst_end_time - inst_start_time).total_seconds() if inst_start_time and inst_end_time else 0
-            drift_rate = drift_seconds / timerange if timerange > 0 else 0
-            print(f'   Applying time drift correction of {drift_seconds} seconds over {timerange} seconds ({drift_rate} seconds per second).')
-            # Apply a linear drift correction across the time range of the data
-            sample_time = sample_time - pd.to_timedelta(drift_rate * (sample_time - inst_start_time).dt.total_seconds(), unit='s')
+        # Keep the uncorrected instrument clock, then apply the linear clock drift correction
+        instrument_clock_time = sample_time
+        sample_time, drift_corrected = nemo_deployments.apply_clock_drift(
+            sample_time, instrument_info, start_deployment, end_deployment)
 
         sbe56_std['sample_time'] = sample_time
-        sbe56_std['instrument_timestamp'] = sample_time
+        sbe56_std['instrument_timestamp'] = instrument_clock_time
         sbe56_std['record_number'] = np.arange(len(sbe56_rawdf))
         sbe56_std['sea_water_temperature'] = sbe56_rawdf['sea_water_temperature'].to_numpy()
     else:
@@ -478,7 +473,8 @@ def nemo_sbe56_wrapper(nemo_name, deployment_name, instrument_name='sbe56', seri
                  'Depth': depth,
                  'institution_info': deployment_info.get('institution_info', {}),
                  'InstrumentType': 'sbe56',
-                 'InstrumentInfo': instrument_info}
+                 'InstrumentInfo': instrument_info,
+                 'DriftCorrected': drift_corrected}
 
     # Round the physical variables for consistency with the SBE37 workflow.
     for var in ['sea_water_temperature']:

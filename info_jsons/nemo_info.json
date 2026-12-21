@@ -1,6 +1,6 @@
 {
-  "valid_platform_names": [
-    "chaba"
-    "nemo-ss"
+  "valid_buoy_names": [
+    "chaba",
+    "nemoss"
   ]
 }

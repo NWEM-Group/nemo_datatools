@@ -39,6 +39,14 @@ warnings.simplefilter(action='ignore', category=FutureWarning)
 import nemo_general_functions as nemo_funcs
 import nemo_deployments
 import nemo_qartod as nemo_qc
+import coastal_OA_proxy_functions as oa_proxy
+
+# Carbonate-system proxy method for SBE37 CTD-O data: 'alin2026' or 'chu2020'
+# (coefficients in info_jsons/oa_proxies.json). With OA_PROXY_USE_CO2SYS,
+# pH, the saturation states and pCO2 come from PyCO2SYS (DIC + TA) rather
+# than the Alin et al. regressions.
+OA_PROXY_METHOD = 'alin2026'
+OA_PROXY_USE_CO2SYS = True
 
 # # SBE37 Functions
 
@@ -229,7 +237,7 @@ def read_sbe37_seabirdcnv(sbe37_file):
     if '.cnv' not in sbe37_file:
         print('File is not a .cnv file. Cannot read with seabird function.')
         return None
-    inst_data = sb_id.cnv_to_instrument_data(filepath=sbe37_file)
+    inst_data = nemo_funcs.read_seabird_cnv(sbe37_file)
     inst_vars = inst_data.measurements.keys()
     inst_df = inst_data._to_dataframe()
     sample_rate = inst_data.interval_s
@@ -605,6 +613,7 @@ def nemo_sbe37_wrapper(nemo_name, deployment_name, instrument_name='sbe37', seri
     # fractional_saturation_of_oxygen_in_sea_water
     sbe37_std = pd.DataFrame()
     instrument_info = {}
+    drift_corrected = False
 
 
     if status == 'recovered':
@@ -637,19 +646,13 @@ def nemo_sbe37_wrapper(nemo_name, deployment_name, instrument_name='sbe37', seri
         else:
             raise KeyError('Recovered SBE37 dataframe missing timestamp/date columns.')
         
-        # Apply time drift correction if necessary
-        if instrument_info.get('time_drift_secs', False):
-            drift_seconds = instrument_info.get('time_drift_secs', 0)
-            inst_start_time = datetime.datetime.strptime(instrument_info.get('start_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('start_time', None) else None
-            inst_end_time = datetime.datetime.strptime(instrument_info.get('end_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('end_time', None) else None
-            timerange = (inst_end_time - inst_start_time).total_seconds() if inst_start_time and inst_end_time else 0
-            drift_rate = drift_seconds / timerange if timerange > 0 else 0
-            print(f'   Applying time drift correction of {drift_seconds} seconds over {timerange} seconds ({drift_rate} seconds per second).')
-            # Apply a linear drift correction across the time range of the data
-            sample_time = sample_time - pd.to_timedelta(drift_rate * (sample_time - inst_start_time).dt.total_seconds(), unit='s')
+        # Keep the uncorrected instrument clock, then apply the linear clock drift correction
+        instrument_clock_time = sample_time
+        sample_time, drift_corrected = nemo_deployments.apply_clock_drift(
+            sample_time, instrument_info, start_deployment, end_deployment)
 
         sbe37_std['sample_time'] = sample_time
-        sbe37_std['instrument_timestamp'] = sample_time
+        sbe37_std['instrument_timestamp'] = instrument_clock_time
         sbe37_std['record_number'] = np.arange(len(sbe37_rawdf))
         sbe37_std['sea_water_temperature'] = sbe37_rawdf['sea_water_temperature'].to_numpy()
         sbe37_std['sea_water_electrical_conductivity'] = sbe37_rawdf['sea_water_electrical_conductivity'].to_numpy()
@@ -752,6 +755,28 @@ def nemo_sbe37_wrapper(nemo_name, deployment_name, instrument_name='sbe37', seri
     sbe37_df['mass_concentration_of_chlorophyll_a_in_sea_water'] = [np.nan for _ in range(0, n_samples)]
     sbe37_df['sea_water_turbidity'] = [np.nan for _ in range(0, n_samples)]
 
+    #####################################################
+    # Calculate the ocean acidification proxy variables #
+    #####################################################
+    oa_method = OA_PROXY_METHOD
+    oa_proxyinfo = None
+    try:
+        print('   ' + datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S') +
+              f': Calculating carbonate-system proxies ({oa_method})...')
+        proxies, oa_proxyinfo = oa_proxy.calculate_proxies(
+            sbe37_std['sea_water_temperature'].to_numpy(),
+            sbe37_std['sea_water_practical_salinity'].to_numpy(),
+            sbe37_std['sea_water_pressure'].to_numpy(),
+            sbe37_std['mass_concentration_of_oxygen_in_sea_water'].to_numpy(),
+            method=oa_method, use_co2sys=OA_PROXY_USE_CO2SYS, lon=lon, lat=lat)
+        for column, values in proxies.items():
+            sbe37_df[column] = values
+        print('   ' + datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S') +
+              ': OA proxy calculations complete.')
+    except Exception as e:
+        oa_proxyinfo = None
+        print(f'   Carbonate-system proxies not calculated ({e}); writing the file without them.')
+
     # Run QARTOD tests on the SBE37 data.
     qartod_valid_sensors = [
         'sea_water_pressure', 'sea_water_temperature', 'sea_water_electrical_conductivity',
@@ -777,14 +802,21 @@ def nemo_sbe37_wrapper(nemo_name, deployment_name, instrument_name='sbe37', seri
                  'Depth': depth,
                  "institution_info": deployment_info.get('institution_info', {}),
                  'InstrumentType': 'ctd',
-                 "InstrumentInfo": instrument_info
+                 "InstrumentInfo": instrument_info,
+                 'DriftCorrected': drift_corrected
     }
+    proxy_columns = []
+    if oa_proxyinfo is not None:
+        nemo_info['oa_proxy_method'] = oa_method
+        nemo_info['oa_proxy'] = oa_proxyinfo
+        nemo_info['co2sys_settings'] = oa_proxy.load_oa_proxies('co2sys_settings')
+        proxy_columns = list(oa_proxy.PROXY_COLUMNS)
 
     # Loop through all the physical variables, and round to the nearest 6 decimal places for consistency with the line-parsing method.
-    for var in ['sea_water_pressure', 'sea_water_temperature', 
-                'sea_water_electrical_conductivity', 'sea_water_practical_salinity', 
-                'sea_water_sigma_theta', 'speed_of_sound_in_sea_water', 
-                'mass_concentration_of_oxygen_in_sea_water', 'fractional_saturation_of_oxygen_in_sea_water']:
+    for var in ['sea_water_pressure', 'sea_water_temperature',
+                'sea_water_electrical_conductivity', 'sea_water_practical_salinity',
+                'sea_water_sigma_theta', 'speed_of_sound_in_sea_water',
+                'mass_concentration_of_oxygen_in_sea_water', 'fractional_saturation_of_oxygen_in_sea_water'] + proxy_columns:
         sbe37_df[var] = [np.round(ii,6) if not pd.isna(ii) else np.nan for ii in sbe37_df[var].to_numpy()]
 
     # Replace any NaN values with -555 for netCDF compatibility

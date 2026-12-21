@@ -28,6 +28,8 @@ from matplotlib import pyplot as plt
 
 import struct
 import codecs
+import ast
+import re
 
 import warnings
 warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -98,10 +100,24 @@ def recalc_xducer_depth(depth_xducer, instr_params, inst_lat):
     
     return newdepth
 
-def get_magnetic_declination(buoy_lat, buoy_lon, datadate):
+# Magnetic declination (degrees) used when none can be retrieved from NOAA
+DEFAULT_MAG_DEC = 16.0
+
+# For realtime data, the average from the existing data within this many days 
+# before the new data is used instead of the default, if there is any
+RECENT_MAG_DEC_DAYS = 7
+
+# Where the magnetic declination came from, as saved with realtime data
+MAG_DEC_SOURCES = {'unknown': 0, 'noaa': 1, 'recent': 2, 'default': 3}
+
+
+def get_magnetic_declination(buoy_lat, buoy_lon, datadate, tries=3):
+
+    # Returns None if the declination cannot be retrieved
 
     from urllib import request
     import json
+    import time
     
     datayear = datadate.year
     datamonth = datadate.month
@@ -119,17 +135,18 @@ def get_magnetic_declination(buoy_lat, buoy_lon, datadate):
                 + '&resultFormat=json')
 
 
-    try:
-        response = request.urlopen(url_find)
-        data_json = json.loads(response.read())
-        mag_dec = data_json['result'][0]['declination']
-    except Exception as e:
-        print('Error occurred when getting the magnetic declination.')
-        print(e)
-        print('Using default mag_dec of 17 degrees')
-        mag_dec = 17.0
+    for ii in range(0,tries):
+        if ii > 0:
+            time.sleep(5*ii)
+        try:
+            with request.urlopen(url_find, timeout=30) as response:
+                data_json = json.loads(response.read())
+            return data_json['result'][0]['declination']
+        except Exception as e:
+            print('Error occurred when getting the magnetic declination.')
+            print(e)
     
-    return mag_dec
+    return None
 
 
 # In[ ]:
@@ -193,15 +210,63 @@ def radians_2_degrees_truenorth(angles):
     
     return angleInDegrees
 
+def find_recent_mag_dec(adcp_xrold, first_time, last_time):
+    
+    # Average the magnetic declination of the existing realtime data, from
+    # RECENT_MAG_DEC_DAYS before the new data until the end of the new data.
+    # Data which used the default is left out. Returns None if there is no data
+    
+    if (adcp_xrold is None) or ('magnetic_declination' not in adcp_xrold):
+        return None
+    
+    times = adcp_xrold['time'].values
+    start_time = pd.Timestamp(first_time) - pd.Timedelta(days=RECENT_MAG_DEC_DAYS)
+    is_used = ((times >= np.datetime64(start_time)) & (times <= np.datetime64(last_time)) & 
+               np.isin(adcp_xrold['magnetic_declination_source'].values, 
+                       [MAG_DEC_SOURCES['noaa'], MAG_DEC_SOURCES['recent']]))
+    mag_decs = adcp_xrold['magnetic_declination'].values[is_used]
+    mag_decs = mag_decs[np.isfinite(mag_decs)]
+    
+    return float(np.mean(mag_decs)) if len(mag_decs) > 0 else None
+
+
+def add_mag_dec(adcp_xr, mag_decs, mag_dec_source):
+    
+    # Add the magnetic declination applied to each ensemble, and its source
+    
+    n_times = adcp_xr.sizes['time']
+    adcp_xr['magnetic_declination'] = xr.DataArray(np.broadcast_to(mag_decs, n_times).astype(float), dims='time')
+    adcp_xr['magnetic_declination'].attrs["long_name"] = 'magnetic_declination'
+    adcp_xr['magnetic_declination'].attrs["description"] = 'magnetic declination applied to the velocities'
+    adcp_xr['magnetic_declination'].attrs["units"] = 'degrees'
+    adcp_xr['magnetic_declination'].attrs["missing_value"] = -(2**15)
+    
+    adcp_xr['magnetic_declination_source'] = xr.DataArray(
+        np.full(n_times, MAG_DEC_SOURCES[mag_dec_source], dtype='int32'), dims='time')
+    adcp_xr['magnetic_declination_source'].attrs["long_name"] = 'magnetic_declination_source'
+    adcp_xr['magnetic_declination_source'].attrs["description"] = (
+        '0: unknown; 1: from NOAA; 2: average of recent data, as NOAA was not available; '
+        '3: default value, as NOAA and recent data were not available')
+    adcp_xr['magnetic_declination_source'].attrs["units"] = '--'
+    
+    return adcp_xr
+
+
 def apply_magnetic_declination(datadates, buoy_lat, buoy_lon, 
-                               vel_beam1, vel_beam2):
+                               vel_beam1, vel_beam2, recent_mag_dec=None):
+    
+    # If the magnetic declination cannot be retrieved from NOAA, then
+    # recent_mag_dec (the average from recent data) is used if it is given, 
+    # or else DEFAULT_MAG_DEC. Returns the rotated velocities, the magnetic 
+    # declination applied to each ensemble, and its source
     
     import numpy as np
     import datetime
     
     ############################################################################
-    # Get a magnetic declination for each unique day of year within the dataset,
-    # and then rotate the horizontal data by the magnetic declination
+    # Get a magnetic declination about once a month within the dataset (it only
+    # changes by ~0.1 degrees per year), and then rotate the horizontal data by 
+    # the magnetic declination
     
     data_days = np.unique([ii.replace(hour=0,minute=0,second=0,microsecond=0) 
                            for ii in datadates])
@@ -211,9 +276,34 @@ def apply_magnetic_declination(datadates, buoy_lat, buoy_lon,
     elif len(data_days) == 1:
         data_days = np.append(data_days, data_days[0]+datetime.timedelta(days=1))
     
+    n_days = (data_days[-1] - data_days[0]).days
+    request_days = [data_days[0] + datetime.timedelta(days=ii) 
+                    for ii in list(range(0, n_days, 30)) + [n_days]]
+    
+    data_days = []
     mag_decs = []
-    for datadate in data_days:
-        mag_decs.append(get_magnetic_declination(buoy_lat, buoy_lon, datadate))
+    for ii, datadate in enumerate(request_days):
+        mag_dec = get_magnetic_declination(buoy_lat, buoy_lon, datadate)
+        if mag_dec is not None:
+            data_days.append(datadate)
+            mag_decs.append(mag_dec)
+        elif (len(mag_decs) == 0) and (ii >= 1):
+            # The service is not available, so stop trying
+            break
+    
+    mag_dec_source = 'noaa'
+    if (len(mag_decs) == 0) and (recent_mag_dec is not None):
+        print('   WARNING: no magnetic declination could be retrieved from NOAA. Using the average from ' + 
+              'recent data, of ' + str(np.round(recent_mag_dec, 4)) + ' degrees.')
+        mag_dec_source = 'recent'
+        data_days = [request_days[0]]
+        mag_decs = [recent_mag_dec]
+    elif len(mag_decs) == 0:
+        mag_dec_source = 'default'
+        print('   WARNING: no magnetic declination could be retrieved from NOAA. Using the default of ' + 
+              str(DEFAULT_MAG_DEC) + ' degrees. Reprocess this data when the service is available.')
+        data_days = [request_days[0]]
+        mag_decs = [DEFAULT_MAG_DEC]
         
     # Convert the dates into ordinal times, with fractional units
     data_orddates = np.array([datetime_toordinal_withseconds(ii) for ii in datadates])
@@ -221,7 +311,6 @@ def apply_magnetic_declination(datadates, buoy_lat, buoy_lon,
         
     # Interpolate the magnetic declination onto the actual date stamps
     mag_decs = np.interp(data_orddates, data_orddays, mag_decs)
-    avg_mag_dec = np.mean(mag_decs)
     
     
     ##############################
@@ -245,7 +334,7 @@ def apply_magnetic_declination(datadates, buoy_lat, buoy_lon,
     vel_beam1_rot = np.sin(np.radians(vel_ang_rot)) * vel_mag
     vel_beam2_rot = np.cos(np.radians(vel_ang_rot)) * vel_mag
     
-    return vel_beam1_rot, vel_beam2_rot, avg_mag_dec
+    return vel_beam1_rot, vel_beam2_rot, mag_decs, mag_dec_source
 
 def calculate_sound_speed_correction(syscon, buoy_info, adcp_time, 
                                      xducer_depth, soundvel, xducer_temp):
@@ -254,26 +343,29 @@ def calculate_sound_speed_correction(syscon, buoy_info, adcp_time,
     # Calculate a correction factor, based upon a calculated sound velocity
 
     # Get the estimated salinty from the instrument parameters
+    # (syscon is the instr_params dictionary from extract_ensemble_data)
     est_salt = syscon['estimated_salinity']
 
     buoy_lon = buoy_info['longitude']
     buoy_lat = buoy_info['latitude']
     NT = len(adcp_time)
+    xducer_depth = np.asarray(xducer_depth, dtype=float)
+    xducer_temp = np.asarray(xducer_temp, dtype=float)
 
-    # Calcuate the estimated salinity, as an "Absolute Salinity" (SA)
-    transducer_abs_sal = [gsw.SA_from_SP(est_salt, xducer_depth, buoy_lon, buoy_lat) 
-                          for ii in range(NT)]
+    # Calcuate the estimated salinity, as an "Absolute Salinity" (SA), one value per ensemble
+    transducer_abs_sal = gsw.SA_from_SP(est_salt, xducer_depth, buoy_lon, buoy_lat)
 
     # Calculate the "Conservative Temperature" (CT)
-    transducer_conservative_temperature = gsw.CT_from_t(transducer_abs_sal , 
+    transducer_conservative_temperature = gsw.CT_from_t(transducer_abs_sal ,
                                                         xducer_temp,
                                                         xducer_depth)
     # Use the SA and CT calculate the sound velocity
-    svel_calc = gsw.sound_speed(transducer_abs_sal, 
-                                transducer_conservative_temperature, 
+    svel_calc = gsw.sound_speed(transducer_abs_sal,
+                                transducer_conservative_temperature,
                                 xducer_depth)
-    sound_corr = svel_calc/soundvel
+    sound_corr = svel_calc/np.asarray(soundvel, dtype=float)
 
+    # The correction is currently disabled: a factor of 1 is applied
     sound_corr = [1 for ii in range(NT)]
 
     return sound_corr
@@ -339,9 +431,10 @@ def adcp_regrid_ensemble(zgrid, zs_adcp, depth_xducer,
                 
                 
             # If the data is correlation or echo data, 
-            # ensure that it remains of the "int" type
+            # keep whole counts. These stay as floats, as
+            # an "int" type cannot hold the missing (NaN) values
             if ('corr' in var) or ('echo' in var):
-                var_regrid = var_regrid.astype(int)
+                var_regrid = np.trunc(var_regrid)
                 
             # Store the new regridded data
             regridded_vars[var] = var_regrid
@@ -350,181 +443,189 @@ def adcp_regrid_ensemble(zgrid, zs_adcp, depth_xducer,
 
 
 
-    def extract_ensemble_data(adcp_records):
+def extract_ensemble_data(adcp_records):
+    
+    n_records = len(adcp_records)
+    adcp_record = adcp_records[0]
+
+    bin_1_dist = adcp_record.fixed_data.bin_1_distance/100
+    bin_ncells = adcp_record.fixed_data.number_of_cells
+    bin_cell_length = adcp_record.fixed_data.depth_cell_length/100
+    z_adcp = bin_cell_length*np.arange(0, bin_ncells) + bin_1_dist
+
+    if adcp_record.sysconfig.beam_facing == 1:
+        beam_dir = 'upfacing'
+    else:
+        beam_dir = 'downfacing'
+    if adcp_record.sysconfig.beam_pattern == 1:
+        beam_pat = 'convex'
+    else:
+        beam_pat = 'concave'
+
+    if adcp_record.coord_transform.coord_transform == 0:
+        coord_xform = 'beam'
+    elif adcp_record.coord_transform.coord_transform == 1:
+        coord_xform = 'instrument'
+    elif adcp_record.coord_transform.coord_transform == 2:
+        coord_xform = 'ship'
+    elif adcp_record.coord_transform.coord_transform == 3:
+        coord_xform = 'earth'
+
+    if adcp_record.fixed_data.system_bandwidth == 0:
+        bandwidth = 'broad'
+    else:
+        bandwidth = 'narrow'
         
-        n_records = len(adcp_records)
-        adcp_record = adcp_records[0]
+    # Note: the PD0 'three_beam_used' bit means a 3-beam solution is *allowed*
+    # when one beam is bad (EX command); it does not mean the instrument has
+    # only three beams. Use the beam count from the fixed leader for that.
+    threebeam_flag = False
+    if adcp_record.coord_transform.three_beam_used == 1:
+        threebeam_flag = True
+    has_beam4 = adcp_record.fixed_data.number_of_beams >= 4
 
-        bin_1_dist = adcp_record.fixed_data.bin_1_distance/100
-        bin_ncells = adcp_record.fixed_data.number_of_cells
-        bin_cell_length = adcp_record.fixed_data.depth_cell_length/100
-        z_adcp = bin_cell_length*np.arange(0, bin_ncells) + bin_1_dist
 
-        if adcp_record.sysconfig.beam_facing == 1:
-            beam_dir = 'upfacing'
+    sys_config = {'frequency': str(adcp_record.sysconfig.frequency) + 'kHz',
+                'beam_direction': beam_dir,
+                'beam_pattern': beam_pat,
+                'beam_angle': adcp_record.fixed_data.beam_angle,
+                'beam_transform': coord_xform,
+                'three_beams': threebeam_flag,
+                'serial_number': adcp_record.fixed_data.serial_number}
+    
+
+    instr_params = {'transmit_pulse_length': adcp_record.fixed_data.transmit_pulse_length/100,
+                    'low_correlation_threshold': adcp_record.fixed_data.low_corr_threshold,
+                    'velocity_error_threshold': adcp_record.fixed_data.error_velocity_max,
+                    'min_percent_good': adcp_record.fixed_data.minimum_percentage,
+                    'heading_bias': adcp_record.fixed_data.heading_bias,
+                    'estimated_salinity': adcp_record.variable_data.salinity,
+                    'bandwidth': bandwidth}
+
+    ens_no = []
+
+    dtnum = []
+    heading = []
+    pitch = []
+    roll = []
+    hdg_std = []
+    pitch_std = []
+    roll_std = []
+    depth_xducer = []
+    soundvel = []
+    xducer_temp = []
+    
+    zadcps = []
+
+    corr_beam1 = []
+    corr_beam2 = []
+    corr_beam3 = []
+    corr_beam4 = []
+
+    echo_beam1 = []
+    echo_beam2 = []
+    echo_beam3 = []
+    echo_beam4 = []
+
+    vel_beam1 = []
+    vel_beam2 = []
+    vel_beam3 = []
+    vel_beam4 = []
+
+
+    # Positions (in adcp_records order) of the ensembles that were kept
+    kept_inds = []
+
+    for ii in range(0,n_records):
+
+        
+        new_dt = datetime.datetime(2000+adcp_records[ii].variable_data.rtc_year,
+                                adcp_records[ii].variable_data.rtc_month,
+                                adcp_records[ii].variable_data.rtc_day,
+                                adcp_records[ii].variable_data.rtc_hour,
+                                adcp_records[ii].variable_data.rtc_minute,
+                                adcp_records[ii].variable_data.rtc_second,
+                                adcp_records[ii].variable_data.rtc_hundredths*10000)  # hundredths of a second -> microseconds
+        if (len(dtnum) > 0) and (new_dt < dtnum[-1]):
+            print('Bad timestamp found in ensemble ' + str(adcp_records[ii].variable_data.ensemble_number) +
+                ' with timestamp ' + str(new_dt) + '. Last timestamp was ' + str(dtnum[-1]) + '. Skipping this ensemble.')
+            continue
+        dtnum.append(new_dt)
+        kept_inds.append(ii)
+        
+
+        ens_no.append(adcp_records[ii].variable_data.ensemble_number)
+
+        bin_1_dist = adcp_records[ii].fixed_data.bin_1_distance/100
+        bin_ncells = adcp_records[ii].fixed_data.number_of_cells
+        bin_cell_length = adcp_records[ii].fixed_data.depth_cell_length/100
+        znew_adcp = bin_cell_length*np.arange(0, bin_ncells) + bin_1_dist
+        zadcps.append(znew_adcp)
+
+        heading.append(adcp_records[ii].variable_data.heading/100)
+        pitch.append(adcp_records[ii].variable_data.pitch/100)
+        roll.append(adcp_records[ii].variable_data.roll/100)
+        hdg_std.append(adcp_records[ii].variable_data.heading_standard_deviation)
+        pitch_std.append(adcp_records[ii].variable_data.pitch_standard_deviation/10)
+        roll_std.append(adcp_records[ii].variable_data.roll_standard_deviation/10)
+        depth_xducer.append(adcp_records[ii].variable_data.depth_of_transducer/10)
+        soundvel.append(adcp_records[ii].variable_data.speed_of_sound)
+        xducer_temp.append(adcp_records[ii].variable_data.temperature/100)
+
+        corr_beam1.append(adcp_records[ii].correlation_magnitudes.beam1)
+        corr_beam2.append(adcp_records[ii].correlation_magnitudes.beam2)
+        corr_beam3.append(adcp_records[ii].correlation_magnitudes.beam3)
+        
+
+        echo_beam1.append(adcp_records[ii].echo_intensity.beam1)
+        echo_beam2.append(adcp_records[ii].echo_intensity.beam2)
+        echo_beam3.append(adcp_records[ii].echo_intensity.beam3)
+
+        vel_beam1.append([np.nan if abs(ii) == 32768 else ii/1000 
+                        for ii in adcp_records[ii].velocities.beam1])
+        vel_beam2.append([np.nan if abs(ii) == 32768 else ii/1000 
+                        for ii in adcp_records[ii].velocities.beam2])
+        vel_beam3.append([np.nan if abs(ii) == 32768 else ii/1000 
+                        for ii in adcp_records[ii].velocities.beam3])
+        
+        
+        if has_beam4:
+            corr_beam4.append(adcp_records[ii].correlation_magnitudes.beam4)
+            echo_beam4.append(adcp_records[ii].echo_intensity.beam4)
+            vel_beam4.append([np.nan if abs(ii) == 32768 else ii/1000 
+                            for ii in adcp_records[ii].velocities.beam4])
         else:
-            beam_dir = 'downfacing'
-        if adcp_record.sysconfig.beam_pattern == 1:
-            beam_pat = 'convex'
-        else:
-            beam_pat = 'concave'
-
-        if adcp_record.coord_transform.coord_transform == 0:
-            coord_xform = 'beam'
-        elif adcp_record.coord_transform.coord_transform == 1:
-            coord_xform = 'instrument'
-        elif adcp_record.coord_transform.coord_transform == 2:
-            coord_xform = 'ship'
-        elif adcp_record.coord_transform.coord_transform == 3:
-            coord_xform = 'earth'
-
-        if adcp_record.fixed_data.system_bandwidth == 0:
-            bandwidth = 'broad'
-        else:
-            bandwidth = 'narrow'
-            
-        threebeam_flag = False
-        if adcp_record.coord_transform.three_beam_used == 1:
-            threebeam_flag = True
+            corr_beam4.append([np.nan for ii in adcp_records[ii].correlation_magnitudes.beam1])
+            echo_beam4.append([np.nan for ii in adcp_records[ii].echo_intensity.beam1])
+            vel_beam4.append([np.nan for ii in adcp_records[ii].velocities.beam1])
             
 
-        sys_config = {'frequency': str(adcp_record.sysconfig.frequency) + 'kHz',
-                    'beam_direction': beam_dir,
-                    'beam_pattern': beam_pat,
-                    'beam_angle': adcp_record.fixed_data.beam_angle,
-                    'beam_transform': coord_xform,
-                    'three_beams': threebeam_flag,
-                    'serial_number': adcp_record.fixed_data.serial_number}
-        
-
-        instr_params = {'transmit_pulse_length': adcp_record.fixed_data.transmit_pulse_length/100,
-                        'low_correlation_threshold': adcp_record.fixed_data.low_corr_threshold,
-                        'velocity_error_threshold': adcp_record.fixed_data.error_velocity_max,
-                        'min_percent_good': adcp_record.fixed_data.minimum_percentage,
-                        'heading_bias': adcp_record.fixed_data.heading_bias,
-                        'estimated_salinity': adcp_record.variable_data.salinity,
-                        'bandwidth': bandwidth}
-
-        ens_no = []
-
-        dtnum = []
-        heading = []
-        pitch = []
-        roll = []
-        hdg_std = []
-        pitch_std = []
-        roll_std = []
-        depth_xducer = []
-        soundvel = []
-        xducer_temp = []
-        
-        zadcps = []
-
-        corr_beam1 = []
-        corr_beam2 = []
-        corr_beam3 = []
-        corr_beam4 = []
-
-        echo_beam1 = []
-        echo_beam2 = []
-        echo_beam3 = []
-        echo_beam4 = []
-
-        vel_beam1 = []
-        vel_beam2 = []
-        vel_beam3 = []
-        vel_beam4 = []
 
 
-        for ii in range(0,n_records):
+    corr_beam1_array = np.array([np.array(ii) for ii in corr_beam1])
+    corr_beam2_array = np.array([np.array(ii) for ii in corr_beam2])
+    corr_beam3_array = np.array([np.array(ii) for ii in corr_beam3])
+    corr_beam4_array = np.array([np.array(ii) for ii in corr_beam4])
 
-            
-            new_dt = datetime.datetime(2000+adcp_records[ii].variable_data.rtc_year,
-                                    adcp_records[ii].variable_data.rtc_month,
-                                    adcp_records[ii].variable_data.rtc_day,
-                                    adcp_records[ii].variable_data.rtc_hour,
-                                    adcp_records[ii].variable_data.rtc_minute,
-                                    adcp_records[ii].variable_data.rtc_second,
-                                    adcp_records[ii].variable_data.rtc_hundredths*1000)
-            if (len(dtnum) > 0) and (new_dt < dtnum[-1]):
-                print('Bad timestamp found in ensemble ' + str(adcp_records[ii].variable_data.ensemble_number) +
-                    ' with timestamp ' + str(new_dt) + '. Last timestamp was ' + str(dtnum[-1]) + '. Skipping this ensemble.')
-                continue
-            dtnum.append(new_dt)
-            
+    echo_beam1_array = np.array([np.array(ii) for ii in echo_beam1])
+    echo_beam2_array = np.array([np.array(ii) for ii in echo_beam2])
+    echo_beam3_array = np.array([np.array(ii) for ii in echo_beam3])
+    echo_beam4_array = np.array([np.array(ii) for ii in echo_beam4])
 
-            ens_no.append(adcp_records[ii].variable_data.ensemble_number)
-
-            bin_1_dist = adcp_records[ii].fixed_data.bin_1_distance/100
-            bin_ncells = adcp_records[ii].fixed_data.number_of_cells
-            bin_cell_length = adcp_records[ii].fixed_data.depth_cell_length/100
-            znew_adcp = bin_cell_length*np.arange(0, bin_ncells) + bin_1_dist
-            zadcps.append(znew_adcp)
-
-            heading.append(adcp_records[ii].variable_data.heading/100)
-            pitch.append(adcp_records[ii].variable_data.pitch/100)
-            roll.append(adcp_records[ii].variable_data.roll/100)
-            hdg_std.append(adcp_records[ii].variable_data.heading_standard_deviation)
-            pitch_std.append(adcp_records[ii].variable_data.pitch_standard_deviation/10)
-            roll_std.append(adcp_records[ii].variable_data.roll_standard_deviation/10)
-            depth_xducer.append(adcp_records[ii].variable_data.depth_of_transducer/10)
-            soundvel.append(adcp_records[ii].variable_data.speed_of_sound)
-            xducer_temp.append(adcp_records[ii].variable_data.temperature/100)
-
-            corr_beam1.append(adcp_records[ii].correlation_magnitudes.beam1)
-            corr_beam2.append(adcp_records[ii].correlation_magnitudes.beam2)
-            corr_beam3.append(adcp_records[ii].correlation_magnitudes.beam3)
-            
-
-            echo_beam1.append(adcp_records[ii].echo_intensity.beam1)
-            echo_beam2.append(adcp_records[ii].echo_intensity.beam2)
-            echo_beam3.append(adcp_records[ii].echo_intensity.beam3)
-
-            vel_beam1.append([np.nan if abs(ii) == 32768 else ii/1000 
-                            for ii in adcp_records[ii].velocities.beam1])
-            vel_beam2.append([np.nan if abs(ii) == 32768 else ii/1000 
-                            for ii in adcp_records[ii].velocities.beam2])
-            vel_beam3.append([np.nan if abs(ii) == 32768 else ii/1000 
-                            for ii in adcp_records[ii].velocities.beam3])
-            
-            
-            if not(threebeam_flag):
-                corr_beam4.append(adcp_records[ii].correlation_magnitudes.beam4)
-                echo_beam4.append(adcp_records[ii].echo_intensity.beam4)
-                vel_beam4.append([np.nan if abs(ii) == 32768 else ii/1000 
-                                for ii in adcp_records[ii].velocities.beam4])
-            else:
-                corr_beam4.append([np.nan for ii in adcp_records[ii].correlation_magnitudes.beam1])
-                echo_beam4.append([np.nan for ii in adcp_records[ii].echo_intensity.beam1])
-                vel_beam4.append([np.nan for ii in adcp_records[ii].velocities.beam1])
-                
-
-
-
-        corr_beam1_array = np.array([np.array(ii) for ii in corr_beam1])
-        corr_beam2_array = np.array([np.array(ii) for ii in corr_beam2])
-        corr_beam3_array = np.array([np.array(ii) for ii in corr_beam3])
-        corr_beam4_array = np.array([np.array(ii) for ii in corr_beam4])
-
-        echo_beam1_array = np.array([np.array(ii) for ii in echo_beam1])
-        echo_beam2_array = np.array([np.array(ii) for ii in echo_beam2])
-        echo_beam3_array = np.array([np.array(ii) for ii in echo_beam3])
-        echo_beam4_array = np.array([np.array(ii) for ii in echo_beam4])
-
-        vel_beam1_array = np.array([np.array(ii) for ii in vel_beam1])
-        vel_beam2_array = np.array([np.array(ii) for ii in vel_beam2])
-        vel_beam3_array = np.array([np.array(ii) for ii in vel_beam3])
-        vel_beam4_array = np.array([np.array(ii) for ii in vel_beam4])
-        
-        
-        return (sys_config, instr_params, zadcps, 
-                ens_no, dtnum, heading, 
-                pitch, roll, hdg_std, pitch_std, roll_std,
-                depth_xducer, soundvel, xducer_temp, 
-            corr_beam1_array, corr_beam2_array, corr_beam3_array, corr_beam4_array,
-            echo_beam1_array, echo_beam2_array, echo_beam3_array, echo_beam4_array,
-            vel_beam1_array, vel_beam2_array, vel_beam3_array, vel_beam4_array
-    )
+    vel_beam1_array = np.array([np.array(ii) for ii in vel_beam1])
+    vel_beam2_array = np.array([np.array(ii) for ii in vel_beam2])
+    vel_beam3_array = np.array([np.array(ii) for ii in vel_beam3])
+    vel_beam4_array = np.array([np.array(ii) for ii in vel_beam4])
+    
+    
+    return (sys_config, instr_params, zadcps, 
+            ens_no, dtnum, heading, 
+            pitch, roll, hdg_std, pitch_std, roll_std,
+            depth_xducer, soundvel, xducer_temp, 
+        corr_beam1_array, corr_beam2_array, corr_beam3_array, corr_beam4_array,
+        echo_beam1_array, echo_beam2_array, echo_beam3_array, echo_beam4_array,
+        vel_beam1_array, vel_beam2_array, vel_beam3_array, vel_beam4_array, kept_inds
+)
 
 
 
@@ -623,8 +724,8 @@ def make_adcp_xr(adcp_filename, buoy_name, deployment_name, lat, lon, depth,
 
     xr_new.attrs['mooring_diagram_baseurl'] = deployment_info.get('mooring_diagram_base', '')
     xr_new.attrs['mooring_diagram_url'] = deployment_info.get('mooring_diagram_base', '') + deployment_name + '_mooring_diagram_final.pdf'
-    xr_new.attrs['time_drift_seconds'] = deployment_info.get('time_drift_seconds', '')
-    xr_new.attrs['time_drift_description'] = 'Number of seconds that the instrument clock drifted from UTC time during the deployment. This is calculated by comparing the instrument clock to the GPS time at the start and end of the deployment. Positive values indicate that the instrument clock was ahead of UTC time, while negative values indicate that the instrument clock was behind UTC time.'
+    # Instrument clock time attributes are set on the final dataset in
+    # buoy_adcp_wrapper, since merging with an existing file drops conflicting attributes.
     
     
     
@@ -813,14 +914,6 @@ def make_adcp_xr(adcp_filename, buoy_name, deployment_name, lat, lon, depth,
     xr_new['echo_intensity_beam4'].attrs["missing_value"] = fillVal
     
     
-    xr_new['echo_intensity_average'] = xr.DataArray(echo_avg, dims=['time','depth'])
-    xr_new['echo_intensity_average'].fillna(fillVal)
-    xr_new['echo_intensity_average'].attrs["long_name"] = 'echo_intensity_average'
-    xr_new['echo_intensity_average'].attrs["description"] = 'average echo intensity across all four beams, at about 0.45 db per count'
-    xr_new['echo_intensity_average'].attrs["units"] = 'db-'
-    xr_new['echo_intensity_average'].attrs["missing_value"] = fillVal
-    
-    
     # Beam velocities
     
     xr_new[beam_names[0]] = xr.DataArray(np.round(vel_beam1_array,6), dims=['time','depth'])
@@ -857,6 +950,41 @@ def make_adcp_xr(adcp_filename, buoy_name, deployment_name, lat, lon, depth,
 # In[ ]:
 
 
+def add_beam_averages(adcp_xr):
+    
+    # Average the correlation and the echo intensity across the four beams, 
+    # leaving out any beams with missing values
+    
+    descriptions = {'correlation': 'average correlation magnitude across all four beams; 255 = perfect correlation',
+                    'echo_intensity': 'average echo intensity across all four beams, at about 0.45 db per count'}
+    
+    for var, description in descriptions.items():
+        total = np.zeros((adcp_xr.sizes['time'], adcp_xr.sizes['depth']))
+        count = np.zeros(total.shape)
+        for ii in range(1,5):
+            beam = adcp_xr[var + '_beam' + str(ii)].transpose('time','depth').values
+            # Missing values are either NaN or negative
+            is_good = beam >= 0
+            total += np.where(is_good, beam, 0)
+            count += is_good
+        
+        # Depths without any data are NaN
+        average = np.full(total.shape, np.nan)
+        np.divide(total, count, out=average, where=count > 0)
+        
+        adcp_xr[var + '_average'] = xr.DataArray(average, dims=['time','depth'])
+        adcp_xr[var + '_average'].attrs["long_name"] = var + '_average'
+        adcp_xr[var + '_average'].attrs["description"] = description
+        adcp_xr[var + '_average'].attrs["units"] = 'db-' if var == 'echo_intensity' else '--'
+        adcp_xr[var + '_average'].attrs["missing_value"] = -(2**15)
+    adcp_xr['correlation_average'].attrs["range"] = '0-255'
+    
+    return adcp_xr
+
+
+# In[ ]:
+
+
 def _find_adcp_files(datadir, buoy_name, deployment_name, serial_num=None, status=None):
     """Discover ADCP data files in datadir matching deployment and optional serial."""
     if not os.path.isdir(datadir):
@@ -866,7 +994,10 @@ def _find_adcp_files(datadir, buoy_name, deployment_name, serial_num=None, statu
     if deployment_name is None or str(deployment_name).strip() == '':
         raise ValueError('deployment_name is required to search for ADCP files.')
 
-    required_suffix = '.000' if status == 'recovered' else '_raw.dat'
+    if status == 'realtime':
+        return _find_adcp_realtime_files(datadir, buoy_name)
+
+    required_suffix = '.000'
     required_tokens = [str(deployment_name).strip().lower()]
     if serial_num is not None and str(serial_num).strip() != '':
         required_tokens.append(str(serial_num).strip().lower())
@@ -917,7 +1048,8 @@ def extract_adcp_full_records(adcp_files: str, datadir: str, rd_bytes: int = Non
         
         adcp_temprecords = {}
         total_lines = len(lines)
-        rec_count = 0
+        # Continue on from any previous files, so that their records are kept
+        rec_count = len(adcp_records)
         print(datetime.datetime.now().strftime('%Y-%b-%d %H:%M:%S') + ': Begin processing...')
         print('   ...Total lines: ' + str(total_lines))
         for ii in range(0,len(lines)):
@@ -927,7 +1059,7 @@ def extract_adcp_full_records(adcp_files: str, datadir: str, rd_bytes: int = Non
                 rec_count = rec_count + 1
                 if rec_count % 5000 == 0:
                     print(datetime.datetime.now().strftime('%Y-%b-%d %H:%M:%S') + 
-                        ': Line ' + str(rec_count) + ' out of ' + str(total_lines) + ' completed...')
+                        ': Line ' + str(ii+1) + ' out of ' + str(total_lines) + ' completed...')
             except:
                 continue
         print('   ...finished reading in data: ' + datetime.datetime.now().strftime('%Y-%b-%d %H:%M:%S'))
@@ -936,81 +1068,104 @@ def extract_adcp_full_records(adcp_files: str, datadir: str, rd_bytes: int = Non
 
     return adcp_records
 
-def extract_adcp_realtime_records(adcp_files: list, datadir: str,
-                                  deployment_info: dict = None):
+def _get_realtime_dirs(buoy_name):
+    """Folders for realtime data: the decoded controller files, and the netCDFs."""
+    _, _, mpk_output = nemo_funcs.get_mpkpaths(buoy_name)
+    datadir = os.path.join(mpk_output, 'adcp')
+    savedir = os.path.join(nemo_funcs.get_info_json()['data_savedir'], 'realtime', buoy_name, 'adcp')
+    return datadir, savedir
 
-    # Extract out information from the deployment info, if it is provided
-    if deployment_info is not None:
-        start_deployment = deployment_info.get('start_deployment', None)
-        end_deployment = deployment_info.get('end_deployment', None)
 
-    # Read and concatenate all found files
-    frames = []
-    for fname in adcp_files:
-        fpath = os.path.join(datadir, fname)
+def _find_adcp_realtime_files(datadir, buoy_name):
+    """Find the daily files from nemo_mpk_decode.py (<buoy>_adcp_YYYYMMDD.csv), in order of date."""
+    if not os.path.isdir(datadir):
+        print(datadir + ' is not a valid directory. Cannot search for ADCP files.')
+        return []
+    pattern = re.escape(buoy_name.lower()) + r'_adcp_\d{8}\.csv$'
+    return sorted([file for file in os.listdir(datadir) if re.match(pattern, file.lower())])
+
+
+def read_adcp_buoy_csv(adcp_file):
+    
+    # Read a daily controller file, with the columns of "timestamp" (nanoseconds
+    # since 1970), "fmt" ("raw" for a python bytes string, or "hex"), and "pd0".
+    # Returns the controller times and ensembles (as bytes) of the valid rows
+    
+    adcp_rawdf = pd.read_csv(adcp_file)
+    
+    timestamps = []
+    ensembles = []
+    for row_time, row_fmt, row_pd0 in zip(adcp_rawdf['timestamp'], adcp_rawdf['fmt'], adcp_rawdf['pd0']):
         try:
-            frames.append(read_adcp_buoy_dataframe(fpath))
-        except Exception:
-            print(f'   Reading {fname} as a dataframe did not work, trying line parsing.')
-            frames.append(read_adcp_buoy_lineparsing(fpath))
-
-    if len(frames) == 1:
-        adcp_rawdf = frames[0]
-    else:
-        adcp_rawdf = pd.concat(frames, ignore_index=True)
-
-    ###################################################
-    # Filter the data and load any existing processed file
-
-    # Filter out only the valid ADCP ensembles
-    adcp_rawdf = adcp_rawdf.query('ValidStr == True' )
-        
-        
-    # Load in the previously processed datafiles, if they exist
-    savedir = deployment_info.get('savedir', None)
-    savefile = deployment_info.get('savefile', None)
-    if os.path.exists(os.path.join(savedir, savefile)):
-        adcp_xrold = xr.load_dataset(os.path.join(savedir, savefile))
-    else:
-        adcp_xrold = None
-        
+            timestamp = pd.Timestamp(int(row_time), unit='ns').to_pydatetime(warn=False)
+            if row_fmt == 'raw':
+                # A bytes string, as in the decoded msgpack files, perhaps within "bytearray()"
+                raw_text = str(row_pd0).strip()
+                if raw_text.startswith('bytearray('):
+                    raw_text = raw_text[len('bytearray('):-1]
+                ensemble = bytes(ast.literal_eval(raw_text))
+                # Remove any echo of the "CE" command
+                if ensemble[:2] == b'CE':
+                    ensemble = ensemble[2:]
+                adcp_hex = ensemble.hex().upper()
+            else:
+                adcp_hex = str(row_pd0).replace(' ', '').strip().upper()
+            if adcp_hex[:2] == 'CE':
+                adcp_hex = adcp_hex[2:]
+            ensemble = bytes.fromhex(adcp_hex)
+        except (ValueError, TypeError, SyntaxError):
+            continue
+        if ensemble[:2] == b'\x7f\x7f':
+            timestamps.append(timestamp)
+            ensembles.append(ensemble)
     
-    # If there is an existsing ADCP file, isolate only the
-    # ADCP records that are new
+    if len(ensembles) < len(adcp_rawdf):
+        print('   Skipped ' + str(len(adcp_rawdf) - len(ensembles)) + ' invalid row(s) in ' + 
+              os.path.basename(adcp_file))
+    
+    return timestamps, ensembles
+
+
+def extract_adcp_realtime_records(adcp_files: list, datadir: str, deployment_info: dict):
+
+    start_deployment = deployment_info.get('start_deployment', None)
+    end_deployment = deployment_info.get('end_deployment', None)
+
+    # Load in the previously processed datafile, if it exists
+    savepath = os.path.join(deployment_info['savedir'], deployment_info['savefile'])
+    adcp_xrold = xr.load_dataset(savepath) if os.path.exists(savepath) else None
+    
+    # Only use data after the existing data. Allow for rounding of the
+    # saved times, so that the last ensemble is not processed again
+    last_ensemble = None
     if adcp_xrold is not None:
-        last_ensemble = pd.Timestamp(adcp_xrold['controller_timestamp'].data[-1]).to_pydatetime()
-        adcp_timestamps = [ii.to_pydatetime() for ii in adcp_rawdf['Timestamp'].to_list()]
-        adcp_rawdf = adcp_rawdf[[ii > last_ensemble for ii in adcp_timestamps]]
-        
-    # Keep data only within the deployment window.
-    valid_time_mask = ~adcp_rawdf['Timestamp'].isna()
-    if start_deployment is not None:
-        valid_time_mask = valid_time_mask & (adcp_rawdf['Timestamp'] >= start_deployment)
-    if end_deployment is not None:
-        valid_time_mask = valid_time_mask & (adcp_rawdf['Timestamp'] <= end_deployment)
-    adcp_rawdf = adcp_rawdf[valid_time_mask]
-        
-    # Ensure that the indexing of the new ADCP dataframe is correct
-    if len(adcp_rawdf) > 0:
-        adcp_rawdf = adcp_rawdf.reset_index(drop=True)
-        adcp_timestamps = [ii.to_pydatetime() for ii in adcp_rawdf['Timestamp'].to_list()]
+        last_ensemble = (pd.Timestamp(adcp_xrold['controller_timestamp'].values.max()) + 
+                         pd.Timedelta(seconds=0.5)).to_pydatetime(warn=False)
+
+    # Only read the files which can have new data
+    first_times = [ii for ii in [start_deployment, last_ensemble] if ii is not None]
+    if len(first_times) > 0:
+        first_day = (max(first_times) - datetime.timedelta(days=1)).strftime('%Y%m%d')
+        adcp_files = [file for file in adcp_files if file[-12:-4] >= first_day]
     
-    if len(adcp_rawdf) == 0:
+    adcp_data = {}
+    for adcp_file in adcp_files:
+        print('   ...Reading file: ' + adcp_file)
+        for timestamp, ensemble in zip(*read_adcp_buoy_csv(os.path.join(datadir, adcp_file))):
+            if (((last_ensemble is not None) and (timestamp <= last_ensemble)) or
+                ((start_deployment is not None) and (timestamp < start_deployment)) or
+                ((end_deployment is not None) and (timestamp > end_deployment))):
+                continue
+            try:
+                adcp_data[timestamp] = adcp_funcs.AdcpPd0Record(ensemble)
+            except (adcp_funcs.PD0ParsingException, struct.error, IndexError):
+                print('   Skipped a bad ensemble at ' + str(timestamp))
+    
+    if len(adcp_data) == 0:
         return None, None, adcp_xrold
     
-    
-    ###############################################################
-    # Convert the ADCP Hex data
-    ###############################################################
-    
-    # Step through each record, and convert the ADCP Hex data into
-    # human-readable data
-    adcp_records = {}
-    for ii in range(0,adcp_rawdf.shape[0]):
-        teststr_raw = adcp_rawdf.loc[ii,'ADCP_Raw'].strip(' ')
-        teststr = bytes.fromhex(teststr_raw)
-
-        adcp_records[ii] = adcp_funcs.AdcpPd0Record(teststr)
+    adcp_timestamps = sorted(adcp_data)
+    adcp_records = {ii: adcp_data[timestamp] for ii, timestamp in enumerate(adcp_timestamps)}
 
     return adcp_records, adcp_timestamps, adcp_xrold
 
@@ -1032,7 +1187,10 @@ def _make_adcp_time_average(orig_xr, minutes, deployment_info):
 
     averaged_vars = {}
     for var_name, data_array in adcp_sorted.data_vars.items():
-        if np.issubdtype(data_array.dtype, np.number):
+        if var_name == 'magnetic_declination_source':
+            # These are codes, so they cannot be averaged. Keep the least reliable source
+            averaged_vars[var_name] = data_array.resample(time=avg_rule).max(keep_attrs=True)
+        elif np.issubdtype(data_array.dtype, np.number):
             averaged_vars[var_name] = data_array.resample(time=avg_rule).mean(skipna=True, keep_attrs=True)
         else:
             averaged_vars[var_name] = data_array.resample(time=avg_rule).first(keep_attrs=True)
@@ -1081,6 +1239,9 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
     datadir, savedir = nemo_funcs.get_datalocations(buoy_name, deployment_name, 'adcp', status=status)
     if status == 'recovered':
         datadir = os.path.join(datadir, 'adcp')
+    else:
+        datadir, savedir = _get_realtime_dirs(buoy_name)
+        os.makedirs(savedir, exist_ok=True)
 
     # Load deployment metadata for serial lookup and output metadata.
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1187,14 +1348,17 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
      depth_xducer, soundvel, xducer_temp, 
      corr_beam1, corr_beam2, corr_beam3, corr_beam4,
      echo_beam1, echo_beam2, echo_beam3, echo_beam4,
-     vel_beam1, vel_beam2, vel_beam3, vel_beam4] = extract_ensemble_data(adcp_records)
+     vel_beam1, vel_beam2, vel_beam3, vel_beam4, kept_inds] = extract_ensemble_data(adcp_records)
     
     if status == 'recovered':
         adcp_timestamps = dtnum 
+    else:
+        # Drop controller timestamps for any ensembles skipped for bad clock values
+        adcp_timestamps = [adcp_timestamps[ii] for ii in kept_inds]
 
     # Calculate a sound speed correction factor, using the estimated salinity
     # and the measured temperature and depth of the transducer. This is used to correct the velocity measurements.
-    svel_corr = calculate_sound_speed_correction(sys_config, deployment_data, adcp_timestamps, 
+    svel_corr = calculate_sound_speed_correction(instr_params, deployment_data, adcp_timestamps,
                                                  depth_xducer, soundvel, xducer_temp)
 
     coord_transform = False
@@ -1224,9 +1388,10 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
         coord_transform = True
         print('   ...Beam transform is in "beam" coordinates. Converted to earth coordinates.')
 
-    if sys_config['beam_transform'] == 'instrument':
+    elif sys_config['beam_transform'] == 'instrument':
 
-        inst2earth = adcp_funcs.inst_to_earth_transform(heading, pitch, roll, 
+        beam_direction = sys_config['beam_direction']
+        inst2earth = adcp_funcs.inst_to_earth_transform(heading, pitch, roll,
                                                         orientation=beam_direction)
 
         vel_earth = np.einsum('tij,tzj->tzi', inst2earth, 
@@ -1241,6 +1406,9 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
         coord_transform = True
         print('   ...Beam transform is in "instrument" coordinates. Converted to earth coordinates.')
 
+    elif sys_config['beam_transform'] == 'earth':
+        pass  # already in earth coordinates
+
     else:
         print('   ...Beam transform is not in "beam", "instrument", or "earth". Cannot process the data. STOP...')
         return
@@ -1253,7 +1421,7 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
     
     depth_xducer = recalc_xducer_depth(depth_xducer, instr_params, lat)    
     depth_xducer = pd.Series(index=dtnum, data=depth_xducer).interpolate(method='time', limit=3, limit_direction='both').to_numpy()
-    depth_xducer = pd.Series(index=dtnum, data=depth_xducer).rolling(window='1H', center=True, min_periods=1).mean().to_numpy()
+    depth_xducer = pd.Series(index=dtnum, data=depth_xducer).rolling(window='1h', center=True, min_periods=1).mean().to_numpy()
     depth_xducer = np.round(depth_xducer, 2)
     depth_xducer[depth_xducer <= 0] = np.nan
     
@@ -1327,8 +1495,10 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
     # Rotate the velocity beams by the magnetic declination
     # Convert horizontal velocity in cartesian components into polar components
     print('   ...Rotate the velocity beams by the magnetic declination')
-    vel_beam1, vel_beam2, avg_mag_dec = apply_magnetic_declination(dtnum, lat, lon, 
-                                                                   vel_beam1, vel_beam2)
+    recent_mag_dec = find_recent_mag_dec(adcp_xrold, dtnum[0], dtnum[-1])
+    vel_beam1, vel_beam2, mag_decs, mag_dec_source = apply_magnetic_declination(
+        dtnum, lat, lon, vel_beam1, vel_beam2, recent_mag_dec)
+    avg_mag_dec = np.mean(mag_decs)
 
 
     ###########################################
@@ -1403,27 +1573,22 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
         reflect_depth = (1-0.07)*np.nanmedian(depth)
         reflect_depthinds = np.where(zgrid > reflect_depth)   
 
-        vel_beam1_regrid[:, reflect_depthinds[0][-1]:] = np.nan
-        vel_beam2_regrid[:, reflect_depthinds[0][-1]:] = np.nan
-        vel_beam3_regrid[:, reflect_depthinds[0][-1]:] = np.nan
-        vel_beam4_regrid[:, reflect_depthinds[0][-1]:] = np.nan    
+        vel_beam1_regrid[:, reflect_depthinds[0]] = np.nan
+        vel_beam2_regrid[:, reflect_depthinds[0]] = np.nan
+        vel_beam3_regrid[:, reflect_depthinds[0]] = np.nan
+        vel_beam4_regrid[:, reflect_depthinds[0]] = np.nan    
 
-        echo_beam1_regrid[:, reflect_depthinds[0][-1]:] = 0
-        echo_beam2_regrid[:, reflect_depthinds[0][-1]:] = 0
-        echo_beam3_regrid[:, reflect_depthinds[0][-1]:] = 0
-        echo_beam4_regrid[:, reflect_depthinds[0][-1]:] = 0    
+        echo_beam1_regrid[:, reflect_depthinds[0]] = 0
+        echo_beam2_regrid[:, reflect_depthinds[0]] = 0
+        echo_beam3_regrid[:, reflect_depthinds[0]] = 0
+        echo_beam4_regrid[:, reflect_depthinds[0]] = 0    
 
-        corr_beam1_regrid[:, reflect_depthinds[0][-1]:] = 0
-        corr_beam2_regrid[:, reflect_depthinds[0][-1]:] = 0
-        corr_beam3_regrid[:, reflect_depthinds[0][-1]:] = 0
-        corr_beam4_regrid[:, reflect_depthinds[0][-1]:] = 0
+        corr_beam1_regrid[:, reflect_depthinds[0]] = 0
+        corr_beam2_regrid[:, reflect_depthinds[0]] = 0
+        corr_beam3_regrid[:, reflect_depthinds[0]] = 0
+        corr_beam4_regrid[:, reflect_depthinds[0]] = 0
 
-    ######################
-    # Calculate an average echo intensity across the four beams
-    print('   ...Calculate an average echo intensity across the four beams')
-    echo_avg = np.nanmean(np.stack([echo_beam1_regrid, echo_beam2_regrid, echo_beam3_regrid, echo_beam4_regrid], axis=-1), axis=-1)
-    
-    
+
     ###############################################################
     # Write all of the extract ADCP data into an xarray dataset
 
@@ -1440,20 +1605,13 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
                  'InstrumentType': 'adcp',
                  'InstrumentInfo': instrument_info}
 
-    # Apply time drift correction if necessary
-    if (status == 'recovered') and (instrument_info.get('time_drift_secs', False)):
-        sample_time = pd.to_datetime(adcp_timestamps.copy())
-
-        drift_seconds = instrument_info.get('time_drift_secs', 0)
-        inst_start_time = datetime.datetime.strptime(instrument_info.get('start_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('start_time', None) else None
-        inst_end_time = datetime.datetime.strptime(instrument_info.get('end_time', None), '%Y-%m-%dT%H:%M:%SZ') if instrument_info.get('end_time', None) else None
-        timerange = (inst_end_time - inst_start_time).total_seconds() if inst_start_time and inst_end_time else 0
-        drift_rate = drift_seconds / timerange if timerange > 0 else 0
-        print(f'   Applying time drift correction of {drift_seconds} seconds over {timerange} seconds ({drift_rate} seconds per second).')
-        # Apply a linear drift correction across the time range of the data
-        drift_seconds = drift_rate * (sample_time - inst_start_time).total_seconds()
-        adcp_timestamps = sample_time - pd.to_timedelta(drift_seconds, unit="s")
-        adcp_timestamps = [ii.to_pydatetime() for ii in adcp_timestamps]
+    # Apply the instrument clock drift correction (recovered data only).
+    # The 'time' coordinate (dtnum, the instrument clock) is corrected;
+    # controller_timestamp (adcp_timestamps) keeps the uncorrected clock.
+    drift_corrected = False
+    if status == 'recovered':
+        dtnum, drift_corrected = nemo_deployments.apply_clock_drift(
+            dtnum, instrument_info, start_deployment, end_deployment)
 
 
     # Build an xarray dataset with the ADCP data
@@ -1463,8 +1621,10 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
                               pitch, roll, hdg_std, pitch_std, roll_std,
                               depth_xducer, soundvel, xducer_temp, 
                               corr_beam1_regrid, corr_beam2_regrid, corr_beam3_regrid, corr_beam4_regrid,
-                              echo_beam1_regrid, echo_beam2_regrid, echo_beam3_regrid, echo_beam4_regrid, echo_avg,
+                              echo_beam1_regrid, echo_beam2_regrid, echo_beam3_regrid, echo_beam4_regrid,
                               vel_beam1_regrid, vel_beam2_regrid, vel_beam3_regrid, vel_beam4_regrid, coord_transform)
+    if status == 'realtime':
+        adcp_xrnew = add_mag_dec(adcp_xrnew, mag_decs, mag_dec_source)
     adcp_xrnew = adcp_xrnew.drop_duplicates(dim='time', keep='last')
     
     
@@ -1472,12 +1632,17 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
     # Save the ADCP data
     #######################################
     if adcp_xrold is not None:
+        # The averages of the beams are calculated after merging
+        adcp_xrold = adcp_xrold.drop_vars(['correlation_average', 'echo_intensity_average'], errors='ignore')
+        if 'magnetic_declination' not in adcp_xrold:
+            adcp_xrold = add_mag_dec(adcp_xrold, np.nan, 'unknown')
         adcp_xr = xr.concat([adcp_xrold, adcp_xrnew], dim='time', 
                             coords=['time'], compat='override', 
                             combine_attrs='drop_conflicts')
         adcp_xr = adcp_xr.drop_duplicates(dim='time', keep='last')
     else:
         adcp_xr = adcp_xrnew
+    adcp_xr = add_beam_averages(adcp_xr)
 
 
     # Restrict the dataset to the deployment window
@@ -1485,9 +1650,15 @@ def buoy_adcp_wrapper(buoy_name, deployment_name, instrument_name='adcp', serial
         adcp_xr = adcp_xr.where(adcp_xr['time'] >= np.datetime64(start_deployment), drop=True)
     if end_deployment is not None:
         adcp_xr = adcp_xr.where(adcp_xr['time'] <= np.datetime64(end_deployment), drop=True)
-    
-    
-    
+    if 'magnetic_declination_source' in adcp_xr:
+        # "where" changes integers into floats
+        adcp_xr['magnetic_declination_source'] = adcp_xr['magnetic_declination_source'].astype('int32')
+
+    # Instrument clock times and drift, where known in the deployment info.
+    # Set on the final dataset, so a merge with an existing file can't drop them.
+    adcp_xr.attrs.update(nemo_deployments.instrument_time_attributes(
+        instrument_info, drift_corrected=drift_corrected, raw_time_variable='controller_timestamp'))
+
     adcp_write_netcdf(adcp_xr.copy(), savedir, savefile)
 
     if average_windows is not None and len(average_windows) > 0:
