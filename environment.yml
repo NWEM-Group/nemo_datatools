@@ -4,6 +4,7 @@ channels:
 dependencies:
   - python=3.11
   - numpy
+  - libblas=*=*openblas  # the MKL build crashes numpy linear algebra on this machine
   - pandas
   - xarray
   - netcdf4
@@ -18,6 +19,11 @@ dependencies:
   - cartopy
   - erddapy
   - ioos_qc
+  - pyco2sys
   - pip
   - pip:
-      - seabirdscientific
+      - seabirdscientific>=3
+variables:
+  # Ignore packages pip installed per-user (AppData\Roaming\Python), which
+  # otherwise take priority over this env's own packages.
+  PYTHONNOUSERSITE: "1"
